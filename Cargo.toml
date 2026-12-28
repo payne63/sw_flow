@@ -7,3 +7,5 @@ edition = "2024"
 gpui-kit = "1"
 jellyflow = "0.19.1"
 jellyflow-gpui-kit = "0.19.1"
+solidworks-automation = { path = "../solidworks-automation" }
+sw-file-direct-acces = { path = "../sw-file-direct-acces" }
