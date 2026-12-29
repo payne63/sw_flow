@@ -144,6 +144,16 @@ fn description(properties: &CustomProperties) -> String {
 
 type CanvasStore = GraphStore<NodeData, (), ()>;
 
+const INPUT_PORT_KEY: &str = "in";
+const OUTPUT_PORT_KEY: &str = "out";
+
+fn workflow_ports(node: NodeId) -> [Port; 2] {
+    [
+        Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
+        Port::new(node, OUTPUT_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
+    ]
+}
+
 const SOLIDWORKS_NODE_WIDTH: f32 = 260.0;
 const SOLIDWORKS_NODE_HEIGHT: f32 = 180.0;
 const OPERATION_NODE_WIDTH: f32 = 260.0;
@@ -269,7 +279,7 @@ fn add_bom_nodes(
             .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
             .with_branch_parent(parent, item.sibling_order)
             .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
-            let node_id = transaction.add_node_with_ports(node, std::iter::empty())?;
+            let node_id = transaction.add_node_with_ports(node, workflow_ports(NodeId::new()))?;
             node_ids.push(node_id);
         }
         Ok(())
@@ -442,8 +452,20 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
         ctx.set_accessible_label(node.data.display_name());
         let scale = |value: f32| ctx.scale_px(value);
         let font = |value: f32| ctx.font_px(value, 6.0, 64.0);
+        let input_port = graph
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == ctx.item.id && port.key == INPUT_PORT_KEY)
+            .map(|port| port.id);
+        let output_port = graph
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == ctx.item.id && port.key == OUTPUT_PORT_KEY)
+            .map(|port| port.id);
 
-        match &node.data {
+        let card = match &node.data {
             NodeData::SolidWorksInput {
                 path,
                 file_kind,
@@ -627,7 +649,45 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                     )
                     .child(div().text_size(px(font(11.0))).child(kind))
             }
-        }
+        };
+
+        let port_size = scale(10.0).max(6.0);
+        let port_handle = |port: PortId, side: HandlePosition| {
+            let recorder = ctx.clone();
+            let handle = gpui_kit::canvas(
+                move |bounds, _, _| {
+                    recorder.record_port_bounds(port, side, bounds);
+                },
+                |_, (), _, _| {},
+            );
+            let handle =
+                match side {
+                    HandlePosition::Left => handle
+                        .absolute()
+                        .left(px(port_size / 2.0))
+                        .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
+                    HandlePosition::Right => handle
+                        .absolute()
+                        .right(px(port_size / 2.0))
+                        .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
+                    _ => handle.absolute(),
+                }
+                .size(px(port_size));
+            div().child(handle).child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .bg(rgb(0xE8F4EE))
+                    .border_1()
+                    .border_color(rgb(0x57B894)),
+            )
+        };
+        let handles = div()
+            .absolute()
+            .inset_0()
+            .children(input_port.map(|port| port_handle(port, HandlePosition::Left)))
+            .children(output_port.map(|port| port_handle(port, HandlePosition::Right)));
+        div().child(card).child(handles).into_any_element()
     })
 }
 
@@ -645,9 +705,9 @@ impl SwFlowEditor {
         canvas_profile.scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
         canvas_profile.scene.parallel_edge_spacing = 18.0;
         canvas_profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
-        canvas_profile.bindings.wheel_zoom_sensitivity = 0.001;
+        canvas_profile.bindings.wheel_zoom_sensitivity = 0.0025;
 
-        canvas_profile.connection.show_node_connect_handles = true;
+        canvas_profile.connection.show_node_connect_handles = false;
         canvas_profile.connection.node_connect_handle_sides =
             SideMask::from_sides([HandlePosition::Right]);
         canvas_profile.connection.node_connect_handle_visibility =
@@ -736,27 +796,35 @@ impl SwFlowEditor {
         let label = action.operation.label().to_owned();
         let result = self.entity_graph_store.update(cx, |store, cx| {
             let result = store.transaction(|transaction| {
-                let target = transaction.add_node_with_ports(
-                    Node::new(
-                        "operation",
-                        action.position,
-                        NodeData::Operation {
-                            label: label.clone(),
-                            source_path,
-                        },
-                    )
-                    .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
-                    std::iter::empty(),
-                )?;
+                let node = Node::new(
+                    "operation",
+                    action.position,
+                    NodeData::Operation {
+                        label: label.clone(),
+                        source_path,
+                    },
+                )
+                .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
+                let target =
+                    transaction.add_node_with_ports(node, workflow_ports(NodeId::new()))?;
+                let source_port = transaction
+                    .graph()
+                    .ports
+                    .values()
+                    .find(|port| port.node == action.source && port.key == OUTPUT_PORT_KEY)
+                    .map(|port| port.id)
+                    .ok_or(StoreError::MissingNode(action.source))?;
+                let target_port = transaction
+                    .graph()
+                    .ports
+                    .values()
+                    .find(|port| port.node == target && port.key == INPUT_PORT_KEY)
+                    .map(|port| port.id)
+                    .ok_or(StoreError::MissingNode(target))?;
+
                 transaction.add_edge(
-                    Edge::with_anchors(
-                        action.source,
-                        EdgeAnchor::side(HandlePosition::Right),
-                        target,
-                        EdgeAnchor::side(HandlePosition::Left),
-                        (),
-                    )
-                    .with_kind(EdgeKind::Flow),
+                    Edge::between_ports(action.source, source_port, target, target_port)
+                        .with_kind(EdgeKind::Flow),
                 )?;
                 Ok(target)
             });
@@ -801,12 +869,13 @@ impl SwFlowEditor {
 
         let position = position.unwrap_or(CanvasPoint { x: 50.0, y: 50.0 });
         let Some(node_id) = self.entity_graph_store.update(cx, |store, cx| {
-            let node_id = match store.add_node(
+            let node_id = match store.add_node_with_ports(
                 Node::new("solidworks_input", position, NodeData::input(path.clone()))
                     .with_fixed_size(CanvasSize::new(
                         SOLIDWORKS_NODE_WIDTH,
                         SOLIDWORKS_NODE_HEIGHT,
                     )),
+                workflow_ports(NodeId::new()),
             ) {
                 Ok(node_id) => node_id,
                 Err(error) => {
@@ -916,11 +985,13 @@ impl Render for SwFlowEditor {
 mod tests {
     use super::{
         BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, CustomProperties, NodeData,
-        SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH, add_bom_nodes,
+        OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
+        SOLIDWORKS_NODE_WIDTH, add_bom_nodes, workflow_ports,
     };
     use gpui_kit::AppContext as _;
     use jellyflow::{
-        BranchConnectorStyle, CanvasPoint, CanvasSize, EdgeRoute, Graph, Node, ViewRect,
+        BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, Graph, HandlePosition,
+        Node, NodeId, PortDirection, ViewRect,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -949,19 +1020,62 @@ mod tests {
     #[gpui_kit::test]
     fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
         cx.update(gpui_kit::init);
-        let mut graph: Graph<NodeData, (), ()> = Graph::new();
-        graph.add_node(
-            Node::new(
-                "solidworks_input",
-                CanvasPoint::new(100.0, 100.0),
-                NodeData::input(PathBuf::from("assembly.sldasm")),
+        let mut store = CanvasStore::new(Graph::new());
+        let source = store
+            .add_node_with_ports(
+                Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("assembly.sldasm")),
+                )
+                .with_fixed_size(CanvasSize::new(
+                    SOLIDWORKS_NODE_WIDTH,
+                    SOLIDWORKS_NODE_HEIGHT,
+                )),
+                workflow_ports(NodeId::new()),
             )
-            .with_fixed_size(CanvasSize::new(
-                SOLIDWORKS_NODE_WIDTH,
-                SOLIDWORKS_NODE_HEIGHT,
-            )),
-        );
-        let store = cx.new(|_| CanvasStore::new(graph));
+            .unwrap();
+        let target = store
+            .add_node_with_ports(
+                Node::new(
+                    "operation",
+                    CanvasPoint::new(600.0, 100.0),
+                    NodeData::Operation {
+                        label: "STEP".to_owned(),
+                        source_path: PathBuf::from("assembly.sldasm"),
+                    },
+                )
+                .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+                workflow_ports(NodeId::new()),
+            )
+            .unwrap();
+        let source_port = store
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == source && port.key == OUTPUT_PORT_KEY)
+            .unwrap()
+            .id;
+        let target_port = store
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == target && port.key == super::INPUT_PORT_KEY)
+            .unwrap()
+            .id;
+
+        store
+            .transaction(|transaction| {
+                transaction.add_edge(Edge::between_ports(
+                    source,
+                    source_port,
+                    target,
+                    target_port,
+                ))
+            })
+            .unwrap();
+        let edge = store.graph().edges.values().next().unwrap().id;
+        let store = cx.new(|_| store);
         let rect = Rc::new(RefCell::new(ViewRect::default()));
         let captured = rect.clone();
         let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
@@ -970,13 +1084,33 @@ mod tests {
         });
         let window = cx.open_window(
             gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
-            |_, cx| jellyflow_gpui_kit::FlowCanvas::new("zoom-test", store, renderer, cx),
+            |_, cx| jellyflow_gpui_kit::FlowCanvas::new("zoom-test", store.clone(), renderer, cx),
         );
         let canvas = window.root(cx).unwrap();
         let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
         ui.refresh().unwrap();
         let initial = *rect.borrow();
         assert!((initial.size.width - SOLIDWORKS_NODE_WIDTH).abs() < 0.01);
+        ui.read(|cx| {
+            let canvas = canvas.read(cx);
+            let engine = canvas.engine();
+            let source_output = engine.view().port_geometry(source_port).unwrap();
+            let target_input = engine.view().port_geometry(target_port).unwrap();
+
+            assert_eq!(source_output.anchor.position, HandlePosition::Right);
+            assert_eq!(target_input.anchor.position, HandlePosition::Left);
+            assert!(source_output.rect_in_node.origin.x > 0.0);
+            assert!(
+                source_output.rect_in_node.origin.x + source_output.rect_in_node.size.width
+                    <= SOLIDWORKS_NODE_WIDTH
+            );
+            assert!(target_input.rect_in_node.origin.x >= 0.0);
+            assert!(
+                target_input.rect_in_node.origin.x + target_input.rect_in_node.size.width
+                    <= OPERATION_NODE_WIDTH
+            );
+            assert!(engine.view().edge_route(edge).is_some());
+        });
 
         ui.update(|window, cx| {
             canvas.update(cx, |canvas, cx| canvas.set_zoom(2.0, None, window, cx));
@@ -985,6 +1119,36 @@ mod tests {
         let zoomed = *rect.borrow();
         assert!((zoomed.size.width - initial.size.width * 2.0).abs() < 0.01);
         assert!((zoomed.size.height - initial.size.height * 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn workflow_nodes_have_left_input_and_right_output_ports() {
+        let mut store = CanvasStore::new(Graph::new());
+        let node = store
+            .add_node_with_ports(
+                Node::new(
+                    "operation",
+                    CanvasPoint::new(0.0, 0.0),
+                    NodeData::Operation {
+                        label: "STEP".to_owned(),
+                        source_path: PathBuf::from("assembly.sldasm"),
+                    },
+                ),
+                workflow_ports(NodeId::new()),
+            )
+            .unwrap();
+        let ports: Vec<_> = store.graph().node_ports(node).collect();
+        assert_eq!(ports.len(), 2);
+        assert!(ports.iter().any(|port| {
+            port.key == super::INPUT_PORT_KEY
+                && port.direction == PortDirection::In
+                && port.side == Some(HandlePosition::Left)
+        }));
+        assert!(ports.iter().any(|port| {
+            port.key == OUTPUT_PORT_KEY
+                && port.direction == PortDirection::Out
+                && port.side == Some(HandlePosition::Right)
+        }));
     }
 
     #[test]
