@@ -9,3 +9,6 @@ jellyflow = "0.19.1"
 jellyflow-gpui-kit = "0.19.1"
 solidworks-automation = { path = "../solidworks-automation" }
 sw-file-direct-acces = { path = "../sw-file-direct-acces" }
+
+[dev-dependencies]
+gpui-kit = { version = "1", features = ["test-support"] }
