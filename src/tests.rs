@@ -4,8 +4,8 @@ use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
     branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
-    SOLIDWORKS_NODE_WIDTH,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
+    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
@@ -284,7 +284,7 @@ fn workflow_nodes_have_left_input_and_right_output_ports() {
         )
         .unwrap();
     let ports: Vec<_> = store.graph().node_ports(node).collect();
-    assert_eq!(ports.len(), 2);
+    assert_eq!(ports.len(), 3);
     assert!(ports.iter().any(|port| {
         port.key == INPUT_PORT_KEY
             && port.direction == PortDirection::In
@@ -292,6 +292,13 @@ fn workflow_nodes_have_left_input_and_right_output_ports() {
     }));
     assert!(ports.iter().any(|port| {
         port.key == OUTPUT_PORT_KEY
+            && port.direction == PortDirection::Out
+            && port.side == Some(HandlePosition::Right)
+    }));
+    // The dedicated operations connector, independent from the hierarchy-side
+    // `out` port: only a wire dragged from it opens the operation menu.
+    assert!(ports.iter().any(|port| {
+        port.key == OPERATION_PORT_KEY
             && port.direction == PortDirection::Out
             && port.side == Some(HandlePosition::Right)
     }));
@@ -390,7 +397,7 @@ fn collapsed_branch_hides_descendants_without_deleting_nodes(
 }
 
 #[gpui_kit::test]
-fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppContext) {
+fn selection_bar_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppContext) {
     cx.update(gpui_kit::init);
     let editor = Rc::new(RefCell::new(None));
     let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
@@ -463,32 +470,15 @@ fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestA
             .unwrap()
             .center()
     });
-    ui.simulate_mouse_down(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.simulate_mouse_up(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.refresh().unwrap();
+    // Left-click selects the node: the canvas floats the action bar above
+    // the selection, like the study-canvas demo.
+    click(&mut ui, position);
     ui.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
-
-    let menu = ui.read(|cx| {
-        let editor = editor.read(cx);
-        let context_menu = editor
-            .node_context_menu
-            .as_ref()
-            .expect("context menu opens");
-        assert!(!context_menu.menu.read(cx).is_empty());
-        context_menu.menu.clone()
-    });
-    ui.update(|window, cx| {
-        assert!(menu.read(cx).focus_handle(cx).is_focused(window));
+    ui.read(|cx| {
+        let canvas = editor.read(cx).canvas.read(cx);
+        assert!(canvas.selection().nodes.contains(&parent));
     });
 
     fn click(
@@ -516,39 +506,34 @@ fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestA
             gpui_kit::base::test_support::snapshots(window)
                 .into_iter()
                 .find(|snapshot| snapshot.label() == Some(label))
-                .expect("menu item is painted")
+                .expect("bar button is painted")
                 .bounds()
                 .center()
         })
         .unwrap()
     }
 
-    let fold_position = item_position(&mut ui, window_handle, "Replier les enfants");
+    let fold_position = item_position(&mut ui, window_handle, "Plier / Déplier");
     click(&mut ui, fold_position);
-    ui.read(|cx| {
-        let canvas = editor.read(cx).canvas.read(cx);
+    ui.update(|window, cx| {
+        let editor = editor.read(cx);
+        let canvas = editor.canvas.read(cx);
         assert!(canvas.engine().view().is_collapsed(parent));
         assert!(!canvas.engine().view().is_node_effectively_visible(bolt));
+        // Running an action hands keyboard focus back to the canvas, so
+        // shortcuts keep a dispatch target.
+        let focus = canvas.focus_handle(cx);
+        assert!(focus.contains_focused(window, cx));
     });
 
-    ui.simulate_mouse_down(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.simulate_mouse_up(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.refresh().unwrap();
+    // The selection persists, so the bar is still there: properties next.
     ui.update(|window, cx| {
         window.draw(cx).clear(cx);
     });
-    let properties_position = item_position(&mut ui, window_handle, "Voir les propriétés");
+    let properties_position = item_position(&mut ui, window_handle, "Propriétés");
     click(&mut ui, properties_position);
-    ui.read(|cx| {
-        assert!(editor.read(cx).node_context_menu.is_none());
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
     });
     let close_position = item_position(&mut ui, window_handle, "Fermer");
     click(&mut ui, close_position);
@@ -556,21 +541,7 @@ fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestA
         window.draw(cx).clear(cx);
     });
 
-    ui.simulate_mouse_down(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.simulate_mouse_up(
-        position,
-        gpui_kit::MouseButton::Right,
-        gpui_kit::Modifiers::default(),
-    );
-    ui.refresh().unwrap();
-    ui.update(|window, cx| {
-        window.draw(cx).clear(cx);
-    });
-    let delete_position = item_position(&mut ui, window_handle, "Supprimer le nœud");
+    let delete_position = item_position(&mut ui, window_handle, "Supprimer");
     click(&mut ui, delete_position);
     ui.read(|cx| {
         let store = editor.read(cx).entity_graph_store.read(cx);
@@ -580,8 +551,8 @@ fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestA
     });
 
     // Ctrl+Z restores the whole lineage in one step. No explicit focus
-    // here: deleting from the context menu must restore focus itself,
-    // otherwise the keystroke has no dispatch target once the menu closes.
+    // here: deleting from the bar must restore focus itself, otherwise the
+    // keystroke has no dispatch target.
     ui.dispatch_keystroke(
         window_handle,
         gpui_kit::Keystroke::parse("ctrl-z").unwrap(),

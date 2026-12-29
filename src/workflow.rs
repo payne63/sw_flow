@@ -5,11 +5,16 @@ pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
 pub(crate) const INPUT_PORT_KEY: &str = "in";
 pub(crate) const OUTPUT_PORT_KEY: &str = "out";
+/// Dedicated operations connector: the orange dot above the hierarchy-side
+/// `out` dot. Only a wire dragged from this port opens the operation menu,
+/// so adding operations stays independent from the hierarchy connector.
+pub(crate) const OPERATION_PORT_KEY: &str = "op";
 
-pub(crate) fn workflow_ports(node: NodeId) -> [Port; 2] {
+pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
     [
         Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
         Port::new(node, OUTPUT_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
+        Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
     ]
 }
 

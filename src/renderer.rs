@@ -1,5 +1,10 @@
 use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
-use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OUTPUT_PORT_KEY};
+use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY};
+
+/// Vertical ratio along the node side for the orange operations dot: above
+/// the centered hierarchy-side `out` dot, so the two connectors stay
+/// visually independent.
+const OPERATION_PORT_RATIO: f32 = 0.22;
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 use jellyflow::*;
@@ -30,6 +35,12 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
             .ports
             .values()
             .find(|port| port.node == ctx.item.id && port.key == OUTPUT_PORT_KEY)
+            .map(|port| port.id);
+        let operation_port = graph
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == ctx.item.id && port.key == OPERATION_PORT_KEY)
             .map(|port| port.id);
 
         let card = match &node.data {
@@ -169,9 +180,12 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 .p(px(scale(12.0)))
                 .gap(px(scale(8.0)))
                 .rounded(px(scale(8.0)))
-                .bg(rgb(0x8DC7B7))
+                // Orange identity for operation nodes: soft orange fill with
+                // a vivid orange border, same lightness relationship as the
+                // other node kinds.
+                .bg(rgb(0xE0A552))
                 .border_1()
-                .border_color(rgb(0x22D6A7))
+                .border_color(rgb(0xE67E22))
                 .text_color(rgb(0xECEFF4))
                 .child(
                     div()
@@ -187,7 +201,13 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
         };
 
         let port_size = scale(10.0).max(6.0);
-        let port_handle = |port: PortId, side: HandlePosition| {
+        // `ratio` positions the dot along the side (0.5 = centered): the
+        // orange operations dot sits above the centered hierarchy-side dot.
+        let port_handle = |port: PortId,
+                           side: HandlePosition,
+                           ratio: f32,
+                           fill: Rgba,
+                           border: Rgba| {
             let recorder = ctx.clone();
             let handle = gpui_kit::canvas(
                 move |bounds, _, _| {
@@ -195,45 +215,48 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 },
                 |_, (), _, _| {},
             );
-            let handle =
-                match side {
-                    HandlePosition::Left => handle
-                        .absolute()
-                        .left(px(port_size / 2.0))
-                        .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
-                    HandlePosition::Right => handle
-                        .absolute()
-                        .right(px(port_size / 2.0))
-                        .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
-                    _ => handle.absolute(),
-                }
-                .size(px(port_size));
+            let top = px((ctx.item.screen_size.height - port_size) * ratio);
+            let handle = match side {
+                HandlePosition::Left => handle.absolute().left(px(port_size / 2.0)).top(top),
+                HandlePosition::Right => handle.absolute().right(px(port_size / 2.0)).top(top),
+                _ => handle.absolute(),
+            }
+            .size(px(port_size));
             // Pastille visible alignée sur le port : à fleur du bord, dans la zone de
             // padding (12 px), pour ne chevaucher ni le texte ni déborder du nœud.
             // Le point d'ancrage du lien (bord des bounds du port) tombe au centre.
             let dot = match side {
-                HandlePosition::Left => div()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
-                HandlePosition::Right => div()
-                    .absolute()
-                    .right(px(0.0))
-                    .top(px((ctx.item.screen_size.height - port_size) / 2.0)),
+                HandlePosition::Left => div().absolute().left(px(0.0)).top(top),
+                HandlePosition::Right => div().absolute().right(px(0.0)).top(top),
                 _ => div().absolute(),
             }
             .size(px(port_size))
             .rounded_full()
-            .bg(rgb(0xE8F4EE))
+            .bg(fill)
             .border_1()
-            .border_color(rgb(0x57B894));
+            .border_color(border);
             div().child(handle).child(dot)
         };
+        let hierarchy_dot = (rgb(0xE8F4EE), rgb(0x57B894));
         let handles = div()
             .absolute()
             .inset_0()
-            .children(input_port.map(|port| port_handle(port, HandlePosition::Left)))
-            .children(output_port.map(|port| port_handle(port, HandlePosition::Right)));
+            .children(input_port.map(|port| {
+                port_handle(port, HandlePosition::Left, 0.5, hierarchy_dot.0, hierarchy_dot.1)
+            }))
+            .children(output_port.map(|port| {
+                port_handle(port, HandlePosition::Right, 0.5, hierarchy_dot.0, hierarchy_dot.1)
+            }))
+            // Orange operations connector, above the hierarchy-side dot.
+            .children(operation_port.map(|port| {
+                port_handle(
+                    port,
+                    HandlePosition::Right,
+                    OPERATION_PORT_RATIO,
+                    rgb(0xE67E22),
+                    rgb(0xF5B041),
+                )
+            }));
         div()
             .h(px(ctx.item.screen_size.height))
             .w(px(ctx.item.screen_size.width))

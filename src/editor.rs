@@ -3,14 +3,14 @@ use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFile
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
     branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
     SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
 use gpui_kit::*;
@@ -34,17 +34,19 @@ struct Undo;
 #[action(namespace = sw_flow, no_json, no_register)]
 struct Redo;
 
-pub(crate) struct NodeContextMenu {
-    position: Point<Pixels>,
-    pub(crate) menu: Entity<PopupMenu>,
-    _subscription: Subscription,
+/// Actions offered by the selection bar, mirroring the study-canvas demo's
+/// `StudyAction` rows.
+#[derive(Clone, Copy)]
+enum SelectionBarAction {
+    Properties,
+    ToggleFold,
+    Delete,
 }
 
 pub(crate) struct SwFlowEditor {
     pub(crate) entity_graph_store: Entity<CanvasStore>,
     pub(crate) canvas: Entity<FlowCanvas<CanvasStore>>,
     focus_handle: FocusHandle,
-    pub(crate) node_context_menu: Option<NodeContextMenu>,
 }
 
 fn custom_properties_content(properties: CustomProperties) -> Scrollable<Div> {
@@ -121,12 +123,32 @@ impl SwFlowEditor {
         canvas_profile.connection.node_connect_handle_visibility =
             NodeConnectHandleVisibility::HoveredOrSelected;
         canvas_profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
-        canvas_profile.bindings.context_menu = true;
+        // No right-click context menu: node actions live in the selection bar
+        // the canvas floats above the selected nodes (bindings.context_menu
+        // defaults to false).
+        // Hierarchy links are locked: no reconnect knobs (which would allow
+        // dragging a branch onto another parent), no cut gesture, no container
+        // drops. The workflow preset already disables the detach zone, child
+        // zone, merge mode and sibling reordering.
+        canvas_profile.scene.show_reconnect_knobs = false;
+        canvas_profile.bindings.right_ctrl_cut = false;
+        canvas_profile.drop.enable_container_drop = false;
 
+        // The selection bar runs its actions on the editor through this weak
+        // handle, the same way the study-canvas demo passes its workspace.
+        let weak_self = cx.entity().downgrade();
         let canvas = cx.new(|cx| {
             FlowCanvas::new("id", xgraph_store.clone(), create_node_renderer(), cx)
                 .with_profile(canvas_profile)
                 .with_appearance(canvas_appearance())
+                .with_selection_overlay_renderer(selection_overlay_renderer(
+                    move |store: &Entity<CanvasStore>,
+                          ctx: &SelectionOverlayContext,
+                          _window: &mut Window,
+                          cx: &mut App| {
+                        selection_bar(store, ctx, &weak_self, cx)
+                    },
+                ))
         });
 
         cx.subscribe_in(
@@ -136,8 +158,17 @@ impl SwFlowEditor {
                 FlowCanvasEvent::WireDropped(drop) => {
                     this.on_wire_dropped(drop, window, cx);
                 }
-                FlowCanvasEvent::ContextMenu(request) => {
-                    this.on_context_menu(request, window, cx);
+                FlowCanvasEvent::Engine(CanvasEvent::SelectionChanged { selection, .. }) => {
+                    // Hierarchy links are locked: keep branch lines out of the
+                    // selection so the Delete key can never detach a child from
+                    // its parent. Node and edge selection are preserved.
+                    if !selection.structural_branches.is_empty() {
+                        let mut cleaned = selection.clone();
+                        cleaned.structural_branches.clear();
+                        this.canvas.update(cx, |canvas, cx| {
+                            canvas.set_selection(cleaned, cx);
+                        });
+                    }
                 }
                 _ => {}
             },
@@ -148,98 +179,7 @@ impl SwFlowEditor {
             entity_graph_store: xgraph_store,
             canvas,
             focus_handle: cx.focus_handle(),
-            node_context_menu: None,
         }
-    }
-
-    fn on_context_menu(
-        &mut self,
-        request: &ContextMenuRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(node) = ({
-            let store = self.entity_graph_store.read(cx);
-            request.owner_node(store)
-        }) else {
-            return;
-        };
-
-        self.show_node_context_menu(node, window.mouse_position(), window, cx);
-    }
-
-    fn show_node_context_menu(
-        &mut self,
-        node: NodeId,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (has_children, collapsed, properties) = {
-            let store = self.entity_graph_store.read(cx);
-            let canvas = self.canvas.read(cx);
-            let engine = canvas.engine();
-            let view = engine.view();
-            let properties = store
-                .graph()
-                .nodes
-                .get(&node)
-                .and_then(|node| match &node.data {
-                    NodeData::SolidWorksInput { properties, .. }
-                    | NodeData::BomComponent { properties, .. } => Some(properties.clone()),
-                    NodeData::Operation { .. } => None,
-                });
-            (
-                view.has_branch_children(node),
-                view.is_collapsed(node),
-                properties,
-            )
-        };
-        let editor = cx.entity();
-        let menu = PopupMenu::build(window, cx, |mut menu, _window, _cx| {
-            if let Some(properties) = properties {
-                let editor = editor.clone();
-                menu = menu.item(PopupMenuItem::new("Voir les propriétés").on_click(
-                    move |_, window, cx| {
-                        editor.update(cx, |editor, cx| {
-                            editor.show_node_properties(properties.clone(), window, cx);
-                        });
-                    },
-                ));
-            }
-            if has_children {
-                let editor = editor.clone();
-                let label = if collapsed {
-                    "Déplier les enfants"
-                } else {
-                    "Replier les enfants"
-                };
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    editor.update(cx, |editor, cx| {
-                        editor.toggle_branch_collapsed(node, window, cx);
-                    });
-                }));
-            }
-            let editor = editor.clone();
-            menu.item(PopupMenuItem::new("Supprimer le nœud").danger().on_click(
-                move |_, window, cx| {
-                    editor.update(cx, |editor, cx| {
-                        editor.delete_node(node, window, cx);
-                    });
-                },
-            ))
-        });
-        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
-            this.node_context_menu = None;
-            cx.notify();
-        });
-        menu.read(cx).focus_handle(cx).focus(window, cx);
-        self.node_context_menu = Some(NodeContextMenu {
-            position,
-            menu,
-            _subscription: subscription,
-        });
-        cx.notify();
     }
 
     fn toggle_branch_collapsed(
@@ -248,11 +188,13 @@ impl SwFlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.node_context_menu = None;
         self.canvas.update(cx, |canvas, cx| {
             canvas.toggle_view_collapsed(node, window, cx);
         });
-        self.focus_handle.focus(window, cx);
+        // The selection bar never holds focus, but make sure keystrokes
+        // keep a dispatch target on the canvas afterwards.
+        let focus = self.canvas.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
     }
 
     fn show_node_properties(
@@ -261,7 +203,6 @@ impl SwFlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.node_context_menu = None;
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("Propriétés du nœud")
@@ -274,14 +215,21 @@ impl SwFlowEditor {
         cx.notify();
     }
 
-    fn delete_node(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        self.node_context_menu = None;
+    fn delete_nodes(&mut self, nodes: &[NodeId], window: &mut Window, cx: &mut Context<Self>) {
         let result = self.entity_graph_store.update(cx, |store, cx| {
-            // The whole branch lineage goes in a single change: one undo
-            // step restores the entire subtree, links included.
-            let nodes = branch_lineage(store.graph(), node);
+            // The whole branch lineage of every selected node goes in a
+            // single change: one undo step restores the entire subtrees,
+            // links included.
+            let mut lineage: Vec<NodeId> = Vec::new();
+            for node in nodes {
+                for id in branch_lineage(store.graph(), *node) {
+                    if !lineage.contains(&id) {
+                        lineage.push(id);
+                    }
+                }
+            }
             let result = store.apply_changes(&[GraphChange::Delete {
-                nodes,
+                nodes: lineage,
                 edges: Vec::new(),
             }]);
             cx.notify();
@@ -291,15 +239,13 @@ impl SwFlowEditor {
         if let Err(error) = result {
             eprintln!("Impossible de supprimer le nœud: {}", error);
         }
-        // The context menu held the focus and is gone now: give it back to
-        // the canvas, otherwise the next keystrokes (Ctrl+Z included) have
-        // no dispatch target and never reach the editor handlers.
+        // Keep keystrokes (Ctrl+Z included) dispatched to the canvas, so they
+        // keep bubbling up to the editor handlers.
         let focus = self.canvas.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
     }
 
     fn undo(&mut self, _action: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        self.node_context_menu = None;
         self.canvas.update(cx, |canvas, cx| {
             canvas.undo(window, cx);
         });
@@ -307,7 +253,6 @@ impl SwFlowEditor {
     }
 
     fn redo(&mut self, _action: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        self.node_context_menu = None;
         self.canvas.update(cx, |canvas, cx| {
             canvas.redo(window, cx);
         });
@@ -316,6 +261,24 @@ impl SwFlowEditor {
 
     fn on_wire_dropped(&mut self, drop: &WireDrop, window: &mut Window, cx: &mut Context<Self>) {
         if drop.reconnecting_edge.is_some() {
+            return;
+        }
+
+        // Only the orange operations port opens the operation menu: a wire
+        // dragged from the hierarchy-side `out` dot or anywhere else keeps
+        // doing nothing, so the two connectors stay independent.
+        let from_operation_port = {
+            let store = self.entity_graph_store.read(cx);
+            match drop.from.anchor {
+                EdgeAnchor::Port(port_id) => store
+                    .graph()
+                    .ports
+                    .values()
+                    .any(|port| port.id == port_id && port.key == OPERATION_PORT_KEY),
+                _ => false,
+            }
+        };
+        if !from_operation_port {
             return;
         }
 
@@ -383,11 +346,13 @@ impl SwFlowEditor {
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
                 let target =
                     transaction.add_node_with_ports(node, workflow_ports(NodeId::new()))?;
+                // The wire starts at the orange operations port, not at the
+                // hierarchy-side `out` dot.
                 let source_port = transaction
                     .graph()
                     .ports
                     .values()
-                    .find(|port| port.node == action.source && port.key == OUTPUT_PORT_KEY)
+                    .find(|port| port.node == action.source && port.key == OPERATION_PORT_KEY)
                     .map(|port| port.id)
                     .ok_or(StoreError::MissingNode(action.source))?;
                 let target_port = transaction
@@ -546,6 +511,123 @@ impl SwFlowEditor {
     }
 }
 
+/// The action bar the canvas floats above the current selection, the same
+/// mechanism as the jellyflow study-canvas demo (`selection_bar` in
+/// examples/study-canvas/src/app/chrome.rs): one row of buttons, dimmed when
+/// disabled. It appears as soon as a node is selected with the left button
+/// and follows the selection (zoom, pan, multi-select) — jellyflow places
+/// it, hides it during gestures and registers it as a click occluder.
+///
+/// Built from the graph only: the renderer runs while the canvas paints, so
+/// it must not borrow the canvas entity. Actions run on the editor through
+/// the weak host handle, like the demo's `host.update(...)`.
+fn selection_bar(
+    store: &Entity<CanvasStore>,
+    ctx: &SelectionOverlayContext,
+    host: &WeakEntity<SwFlowEditor>,
+    cx: &App,
+) -> Div {
+    let graph = store.read(cx).graph();
+    let nodes: Vec<NodeId> = ctx
+        .selected_nodes
+        .iter()
+        .copied()
+        .filter(|id| graph.nodes.contains_key(id))
+        .collect();
+    if nodes.is_empty() {
+        return div();
+    }
+    let single = nodes.len() == 1;
+    let properties = if single {
+        graph.nodes.get(&nodes[0]).and_then(|node| match &node.data {
+            NodeData::SolidWorksInput { properties, .. }
+            | NodeData::BomComponent { properties, .. } => Some(properties.clone()),
+            NodeData::Operation { .. } => None,
+        })
+    } else {
+        None
+    };
+    let has_children = single
+        && graph
+            .nodes
+            .values()
+            .any(|node| node.branch_parent == Some(nodes[0]));
+    let items: [(&str, &str, bool, SelectionBarAction); 3] = [
+        (
+            "properties",
+            "Propriétés",
+            properties.is_some(),
+            SelectionBarAction::Properties,
+        ),
+        (
+            "fold",
+            "Plier / Déplier",
+            has_children,
+            SelectionBarAction::ToggleFold,
+        ),
+        ("delete", "Supprimer", true, SelectionBarAction::Delete),
+    ];
+    // Dark palette, identical to the demo's.
+    let surface = hsla(0.62, 0.22, 0.16, 1.0);
+    let border = hsla(0.62, 0.22, 0.33, 1.0);
+    let text = hsla(0.61, 0.16, 0.93, 1.0);
+    let hover = hsla(0.62, 0.24, 0.25, 1.0);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(1.0))
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(border)
+        .bg(surface)
+        .shadow_md()
+        .children(items.into_iter().map(|(id, label, enabled, action)| {
+            let host = host.clone();
+            let nodes = nodes.clone();
+            let properties = properties.clone();
+            let button = div()
+                .id(format!("selection-bar-{id}"))
+                .test_support()
+                .aria_label(label)
+                .h(px(24.0))
+                .min_w(px(24.0))
+                .px(px(7.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_medium()
+                .text_color(text)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(label);
+            if enabled {
+                button.on_click(move |_, window, cx| {
+                    let _ = host.update(cx, |this, cx| match action {
+                        SelectionBarAction::Properties => {
+                            if let Some(properties) = properties.clone() {
+                                this.show_node_properties(properties, window, cx);
+                            }
+                        }
+                        SelectionBarAction::ToggleFold => {
+                            if let [node] = nodes.as_slice() {
+                                this.toggle_branch_collapsed(*node, window, cx);
+                            }
+                        }
+                        SelectionBarAction::Delete => {
+                            this.delete_nodes(&nodes, window, cx);
+                        }
+                    });
+                })
+            } else {
+                button.opacity(0.4).cursor_default()
+            }
+        }))
+}
+
 impl Render for SwFlowEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -556,16 +638,5 @@ impl Render for SwFlowEditor {
             .on_action(cx.listener(Self::redo))
             .on_drop(cx.listener(Self::on_file_dropped))
             .child(self.canvas.clone())
-            .children(self.node_context_menu.as_ref().map(|context_menu| {
-                deferred(
-                    anchored()
-                        .position(context_menu.position)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(context_menu.menu.clone()),
-                )
-                .with_priority(gpui_kit::base::layer_priority(
-                    gpui_kit::base::POPUP_PRIORITY,
-                ))
-            }))
     }
 }
