@@ -63,7 +63,9 @@ impl NodeData {
             | Self::Operation {
                 source_path: path, ..
             } => Some(path),
-            Self::BomComponent { .. } => None,
+            // The instance path is not a real file: only the document path
+            // lets a wire dropped on empty canvas offer the file operations.
+            Self::BomComponent { file_path, .. } => file_path.as_deref().map(Path::new),
         }
     }
 

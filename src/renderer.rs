@@ -1,4 +1,4 @@
-use crate::node_data::{NodeData, description, part_number};
+use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
 use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OUTPUT_PORT_KEY};
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
@@ -89,6 +89,14 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                     name.clone()
                 };
                 let subtitle = file_path.as_deref().unwrap_or(path);
+                // Parts wear the same blue as SolidWorks part inputs so they
+                // stand out from the green sub-assemblies of the tree.
+                let (background, border, subtitle_color, badge_text_color) = if *is_assembly {
+                    (rgb(0x315F4A), rgb(0x57B894), rgb(0xD5E8DE), rgb(0x10231C))
+                } else {
+                    let (background, border) = SolidWorksFileKind::Part.colors();
+                    (background, border, rgb(0xE5EDF5), rgb(0x10233A))
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -96,9 +104,9 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                     .p(px(scale(12.0)))
                     .gap(px(scale(4.0)))
                     .rounded(px(scale(8.0)))
-                    .bg(rgb(0x315F4A))
+                    .bg(background)
                     .border_1()
-                    .border_color(rgb(0x57B894))
+                    .border_color(border)
                     .text_color(rgb(0xECEFF4))
                     .child(
                         div()
@@ -114,7 +122,7 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                             .w_full()
                             .overflow_hidden()
                             .text_size(px(font(11.0)))
-                            .text_color(rgb(0xD5E8DE))
+                            .text_color(subtitle_color)
                             .truncate()
                             .child(subtitle.to_owned()),
                     )
@@ -134,8 +142,8 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                                     .flex_shrink_0()
                                     .p(px(scale(4.0)))
                                     .rounded_full()
-                                    .bg(rgb(0x57B894))
-                                    .text_color(rgb(0x10231C))
+                                    .bg(border)
+                                    .text_color(badge_text_color)
                                     .font_bold()
                                     .text_size(px(font(10.0)))
                                     .child(format!("×{quantity}"))

@@ -1,6 +1,6 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::SwFlowEditor;
-use crate::node_data::{CustomProperties, NodeData};
+use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
     branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
@@ -13,7 +13,7 @@ use jellyflow::{
     GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
 };
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 fn component(
@@ -937,4 +937,38 @@ fn deleting_a_node_removes_its_whole_lineage_in_one_undoable_step() {
     assert!(store.can_redo());
     assert!(store.redo());
     assert_eq!(store.graph().nodes.len(), 1);
+}
+
+#[test]
+fn bom_component_source_path_exposes_its_document_file() {
+    let component = |file_path: Option<&str>, is_assembly: bool| NodeData::BomComponent {
+        name: "Bolt".to_owned(),
+        path: "bolt@Root".to_owned(),
+        file_path: file_path.map(str::to_owned),
+        is_assembly,
+        suppressed: false,
+        hidden: false,
+        quantity: 1,
+        properties: CustomProperties::new(),
+    };
+
+    // A wire dropped on empty canvas from this node must find the part file
+    // to propose its operations, exactly like a SolidWorks input node.
+    let part = component(Some("C:\\components\\bolt.SLDPRT"), false);
+    let source_path = part.source_path().expect("part document path");
+    assert_eq!(source_path, Path::new("C:\\components\\bolt.SLDPRT"));
+    assert_eq!(
+        SolidWorksFileKind::from_path(source_path),
+        Some(SolidWorksFileKind::Part)
+    );
+
+    let assembly = component(Some("C:\\components\\sub.SLDASM"), true);
+    assert_eq!(
+        SolidWorksFileKind::from_path(assembly.source_path().expect("assembly document path")),
+        Some(SolidWorksFileKind::Assembly)
+    );
+
+    // A virtual component without any document file still has no source:
+    // dropping a wire from it keeps doing nothing.
+    assert_eq!(component(None, false).source_path(), None);
 }
