@@ -1,10 +1,10 @@
-use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
-use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
@@ -364,10 +364,17 @@ impl SolidWorksFileKind {
     }
 }
 
+struct NodeContextMenu {
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    _subscription: Subscription,
+}
+
 struct SwFlowEditor {
     entity_graph_store: Entity<CanvasStore>,
     canvas: Entity<FlowCanvas<CanvasStore>>,
     focus_handle: FocusHandle,
+    node_context_menu: Option<NodeContextMenu>,
 }
 
 fn custom_properties_content(properties: CustomProperties) -> Scrollable<Div> {
@@ -410,42 +417,14 @@ fn custom_properties_content(properties: CustomProperties) -> Scrollable<Div> {
         })
 }
 
-fn delete_node_button(graph_store: Entity<CanvasStore>, node_id: NodeId, zoom: f32) -> Button {
-    let size = (24.0 * zoom).max(8.0);
-    Button::new(format!("delete-node-{node_id}"))
-        .ghost()
-        .with_size(px(size))
-        .p(px((4.0 * zoom).max(1.0)))
-        .bg(transparent_black())
-        .text_color(rgb(0xFFFFFF))
-        .border_0()
-        .icon(Icon::default().with_size(px(size * 0.75)).data(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##,
-        ))
-        .tooltip("Supprimer le nœud")
-        .accessibility_label("Supprimer le nœud")
-        .on_click({
-            let graph_store = graph_store.clone();
-            move |_, _, cx| {
-                let result = graph_store.update(cx, |store, cx| {
-                    let result = store.apply_changes(&[GraphChange::Delete {
-                        nodes: vec![node_id],
-                        edges: Vec::new(),
-                    }]);
-                    cx.notify();
-                    cx.refresh_windows();
-                    result
-                });
-                if let Err(error) = result {
-                    eprintln!("Impossible de supprimer le nœud: {}", error);
-                }
-            }
-        })
+fn canvas_appearance() -> CanvasAppearance {
+    CanvasAppearance::default()
+        .with_theme(CanvasTheme::dark())
+        .with_chrome(CanvasChromeStyle::gpui_defaults().with_focus_rings([(0.0, 2.0); 2]))
 }
 
 fn create_node_renderer() -> NodeRenderer<CanvasStore> {
     node_renderer_mut(|store, ctx, _window, cx| {
-        let graph_store = store.clone();
         let graph: &CanvasStore = store.read(cx);
         let node = graph.graph().nodes.get(&ctx.item.id).unwrap();
         let kind = node.kind.clone();
@@ -474,20 +453,6 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 let (background, border) = file_kind.colors();
                 let title = part_number(properties, path);
                 let description = description(properties);
-                let node_id = ctx.item.id;
-                let popup_properties = properties.clone();
-                let trigger = Button::new(format!("solidworks-details-{node_id}"))
-                    .ghost()
-                    .with_size(px(scale(24.0).max(8.0)))
-                    .p(px(scale(4.0).max(1.0)))
-                    .icon(Icon::from(IconName::Info).with_size(px(scale(18.0).max(6.0))))
-                    .tooltip("Voir les propriétés personnalisées")
-                    .accessibility_label("Voir toutes les propriétés personnalisées")
-                    .text_color(rgb(0xFFFFFF));
-                let details = Popover::new(format!("solidworks-details-popover-{node_id}"))
-                    .trigger(trigger)
-                    .content(move |_, _, _| custom_properties_content(popup_properties.clone()));
-                let delete = delete_node_button(graph_store.clone(), node_id, ctx.zoom);
 
                 div()
                     .flex()
@@ -500,15 +465,6 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                     .border_1()
                     .border_color(border)
                     .text_color(rgb(0xECEFF4))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .child(ctx.nodrag(details))
-                            .child(ctx.nodrag(delete)),
-                    )
                     .child(
                         div()
                             .w_full()
@@ -536,29 +492,14 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 is_assembly,
                 suppressed,
                 hidden,
-                properties,
+                ..
             } => {
-                let node_id = ctx.item.id;
                 let title = if name.is_empty() {
                     path.clone()
                 } else {
                     name.clone()
                 };
                 let subtitle = file_path.as_deref().unwrap_or(path);
-                let delete = delete_node_button(graph_store.clone(), node_id, ctx.zoom);
-                let popup_properties = properties.clone();
-                let trigger = Button::new(format!("bom-properties-{node_id}"))
-                    .ghost()
-                    .with_size(px(scale(24.0).max(8.0)))
-                    .p(px(scale(4.0).max(1.0)))
-                    .icon(Icon::from(IconName::Info).with_size(px(scale(18.0).max(6.0))))
-                    .tooltip("Voir les propriétés du composant")
-                    .accessibility_label("Voir les propriétés du composant")
-                    .text_color(rgb(0xFFFFFF));
-                let details = Popover::new(format!("bom-properties-popover-{node_id}"))
-                    .trigger(trigger)
-                    .content(move |_, _, _| custom_properties_content(popup_properties.clone()));
-
                 div()
                     .flex()
                     .flex_col()
@@ -570,15 +511,6 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                     .border_1()
                     .border_color(rgb(0x57B894))
                     .text_color(rgb(0xECEFF4))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .child(ctx.nodrag(details))
-                            .child(ctx.nodrag(delete)),
-                    )
                     .child(
                         div()
                             .w_full()
@@ -615,40 +547,28 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                         div().child("")
                     })
             }
-            NodeData::Operation { .. } => {
-                let node_id = ctx.item.id;
-                let delete = delete_node_button(graph_store.clone(), node_id, ctx.zoom);
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .p(px(scale(12.0)))
-                    .gap(px(scale(8.0)))
-                    .rounded(px(scale(8.0)))
-                    .bg(rgb(0x8DC7B7))
-                    .border_1()
-                    .border_color(rgb(0x22D6A7))
-                    .text_color(rgb(0xECEFF4))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .w_full()
-                            .child(ctx.nodrag(delete)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .font_bold()
-                            .text_size(px(font(15.0)))
-                            .text_color(rgb(0xFFFFFF))
-                            .truncate()
-                            .child(node.data.display_name()),
-                    )
-                    .child(div().text_size(px(font(11.0))).child(kind))
-            }
+            NodeData::Operation { .. } => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p(px(scale(12.0)))
+                .gap(px(scale(8.0)))
+                .rounded(px(scale(8.0)))
+                .bg(rgb(0x8DC7B7))
+                .border_1()
+                .border_color(rgb(0x22D6A7))
+                .text_color(rgb(0xECEFF4))
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .font_bold()
+                        .text_size(px(font(15.0)))
+                        .text_color(rgb(0xFFFFFF))
+                        .truncate()
+                        .child(node.data.display_name()),
+                )
+                .child(div().text_size(px(font(11.0))).child(kind)),
         };
 
         let port_size = scale(10.0).max(6.0);
@@ -687,7 +607,13 @@ fn create_node_renderer() -> NodeRenderer<CanvasStore> {
             .inset_0()
             .children(input_port.map(|port| port_handle(port, HandlePosition::Left)))
             .children(output_port.map(|port| port_handle(port, HandlePosition::Right)));
-        div().child(card).child(handles).into_any_element()
+        div()
+            .h(px(ctx.item.screen_size.height))
+            .w(px(ctx.item.screen_size.width))
+            .overflow_hidden()
+            .child(card)
+            .child(handles)
+            .into_any_element()
     })
 }
 
@@ -697,7 +623,6 @@ impl SwFlowEditor {
         let workflowstore = CanvasStore::new(graph);
         let xgraph_store = cx.new(|_| workflowstore);
 
-        let canvas_theme = CanvasTheme::dark();
         let mut canvas_profile = CanvasProfile::workflow();
         canvas_profile.drop.orientation = BranchLayoutMode::Right;
         canvas_profile.scene.structural_connectors =
@@ -713,20 +638,25 @@ impl SwFlowEditor {
         canvas_profile.connection.node_connect_handle_visibility =
             NodeConnectHandleVisibility::HoveredOrSelected;
         canvas_profile.connection.empty_wire_drop = EmptyWireDropPolicy::EmitWireDrop;
+        canvas_profile.bindings.context_menu = true;
 
         let canvas = cx.new(|cx| {
             FlowCanvas::new("id", xgraph_store.clone(), create_node_renderer(), cx)
                 .with_profile(canvas_profile)
-                .with_appearance(CanvasAppearance::default().with_theme(canvas_theme))
+                .with_appearance(canvas_appearance())
         });
 
         cx.subscribe_in(
             &canvas,
             window,
-            |this, _, event: &FlowCanvasEvent, window, cx| {
-                if let FlowCanvasEvent::WireDropped(drop) = event {
+            |this, _, event: &FlowCanvasEvent, window, cx| match event {
+                FlowCanvasEvent::WireDropped(drop) => {
                     this.on_wire_dropped(drop, window, cx);
                 }
+                FlowCanvasEvent::ContextMenu(request) => {
+                    this.on_context_menu(request, window, cx);
+                }
+                _ => {}
             },
         )
         .detach();
@@ -735,6 +665,145 @@ impl SwFlowEditor {
             entity_graph_store: xgraph_store,
             canvas,
             focus_handle: cx.focus_handle(),
+            node_context_menu: None,
+        }
+    }
+
+    fn on_context_menu(
+        &mut self,
+        request: &ContextMenuRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node) = ({
+            let store = self.entity_graph_store.read(cx);
+            request.owner_node(store)
+        }) else {
+            return;
+        };
+
+        self.show_node_context_menu(node, window.mouse_position(), window, cx);
+    }
+
+    fn show_node_context_menu(
+        &mut self,
+        node: NodeId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (has_children, collapsed, properties) = {
+            let store = self.entity_graph_store.read(cx);
+            let canvas = self.canvas.read(cx);
+            let engine = canvas.engine();
+            let view = engine.view();
+            let properties = store
+                .graph()
+                .nodes
+                .get(&node)
+                .and_then(|node| match &node.data {
+                    NodeData::SolidWorksInput { properties, .. }
+                    | NodeData::BomComponent { properties, .. } => Some(properties.clone()),
+                    NodeData::Operation { .. } => None,
+                });
+            (
+                view.has_branch_children(node),
+                view.is_collapsed(node),
+                properties,
+            )
+        };
+        let editor = cx.entity();
+        let menu = PopupMenu::build(window, cx, |mut menu, _window, _cx| {
+            if let Some(properties) = properties {
+                let editor = editor.clone();
+                menu = menu.item(PopupMenuItem::new("Voir les propriétés").on_click(
+                    move |_, window, cx| {
+                        editor.update(cx, |editor, cx| {
+                            editor.show_node_properties(properties.clone(), window, cx);
+                        });
+                    },
+                ));
+            }
+            if has_children {
+                let editor = editor.clone();
+                let label = if collapsed {
+                    "Déplier les enfants"
+                } else {
+                    "Replier les enfants"
+                };
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.toggle_branch_collapsed(node, window, cx);
+                    });
+                }));
+            }
+            let editor = editor.clone();
+            menu.item(PopupMenuItem::new("Supprimer le nœud").danger().on_click(
+                move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.delete_node(node, window, cx);
+                    });
+                },
+            ))
+        });
+        let subscription = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.node_context_menu = None;
+            cx.notify();
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        self.node_context_menu = Some(NodeContextMenu {
+            position,
+            menu,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn toggle_branch_collapsed(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.node_context_menu = None;
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.toggle_view_collapsed(node, window, cx);
+        });
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn show_node_properties(
+        &mut self,
+        properties: CustomProperties,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.node_context_menu = None;
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Propriétés du nœud")
+                .child(DialogContent::new().child(custom_properties_content(properties.clone())))
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().trigger(|button: Button| button.label("Fermer"))),
+                )
+        });
+        cx.notify();
+    }
+
+    fn delete_node(&mut self, node: NodeId, _window: &mut Window, cx: &mut Context<Self>) {
+        self.node_context_menu = None;
+        let result = self.entity_graph_store.update(cx, |store, cx| {
+            let result = store.apply_changes(&[GraphChange::Delete {
+                nodes: vec![node],
+                edges: Vec::new(),
+            }]);
+            cx.notify();
+            cx.refresh_windows();
+            result
+        });
+        if let Err(error) = result {
+            eprintln!("Impossible de supprimer le nœud: {}", error);
         }
     }
 
@@ -978,6 +1047,17 @@ impl Render for SwFlowEditor {
             .on_action(cx.listener(Self::create_operation_node))
             .on_drop(cx.listener(Self::on_file_dropped))
             .child(self.canvas.clone())
+            .children(self.node_context_menu.as_ref().map(|context_menu| {
+                deferred(
+                    anchored()
+                        .position(context_menu.position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(context_menu.menu.clone()),
+                )
+                .with_priority(gpui_kit::base::layer_priority(
+                    gpui_kit::base::POPUP_PRIORITY,
+                ))
+            }))
     }
 }
 
@@ -986,12 +1066,12 @@ mod tests {
     use super::{
         BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, CustomProperties, NodeData,
         OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
-        SOLIDWORKS_NODE_WIDTH, add_bom_nodes, workflow_ports,
+        SOLIDWORKS_NODE_WIDTH, SwFlowEditor, add_bom_nodes, workflow_ports,
     };
-    use gpui_kit::AppContext as _;
+    use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
     use jellyflow::{
-        BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, Graph, HandlePosition,
-        Node, NodeId, PortDirection, ViewRect,
+        BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, Graph, GraphSource as _,
+        HandlePosition, Node, NodeId, PortDirection, ViewRect,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -1014,6 +1094,105 @@ mod tests {
             properties: CustomProperties::new(),
             transform: None,
             children,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn fixed_node_visual_size_matches_geometry_when_zoomed_out(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut store = CanvasStore::new(Graph::new());
+        let source = store
+            .add_node_with_ports(
+                Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("assembly.sldasm")),
+                )
+                .with_fixed_size(CanvasSize::new(
+                    SOLIDWORKS_NODE_WIDTH,
+                    SOLIDWORKS_NODE_HEIGHT,
+                )),
+                workflow_ports(NodeId::new()),
+            )
+            .unwrap();
+        let store = cx.new(|_| store);
+        let rects = Rc::new(RefCell::new(Vec::new()));
+        let captured = rects.clone();
+        let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+            captured.borrow_mut().push(ctx.item.screen_rect());
+            super::create_node_renderer()(store, ctx, window, cx)
+        });
+        let window = cx.open_window(
+            gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+            move |_, cx| {
+                jellyflow_gpui_kit::FlowCanvas::new("zoom-size-test", store.clone(), renderer, cx)
+                    .with_appearance(super::canvas_appearance())
+            },
+        );
+        let window_handle = window.into();
+        let canvas = window.root(cx).unwrap();
+        let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+        ui.refresh().unwrap();
+        ui.update(|window, cx| {
+            let focus = canvas.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        ui.dispatch_keystroke(
+            window_handle,
+            gpui_kit::Keystroke::parse(if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            })
+            .unwrap(),
+        );
+        for zoom in [1.0, 0.5, 0.25] {
+            ui.update(|window, cx| {
+                canvas.update(cx, |canvas, cx| canvas.set_zoom(zoom, None, window, cx));
+            });
+            ui.refresh().unwrap();
+            let actual = rects.borrow().last().copied().unwrap();
+            let painted = ui.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| {
+                        let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                        (bounds.origin.x - actual.origin.x).abs() < 1.0
+                            && (bounds.origin.y - actual.origin.y).abs() < 1.0
+                            && bounds.size.width > 50.0
+                            && bounds.size.height > 20.0
+                    })
+                    .map(|quad| {
+                        (
+                            quad.bounds.map(|value| value.as_f32() / scale),
+                            quad.border_widths.top.as_f32() / scale,
+                            quad.border_color,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert!(!painted.is_empty());
+            let selection_color = ui.read(|cx| canvas.read(cx).appearance().theme.edge_selected);
+            for (bounds, border_width, border_color) in painted {
+                assert!(
+                    (bounds.origin.x - actual.origin.x).abs() < 0.01
+                        && (bounds.origin.y - actual.origin.y).abs() < 0.01
+                        && (bounds.size.width - actual.size.width).abs() < 0.01
+                        && (bounds.size.height - actual.size.height).abs() < 0.01,
+                    "zoom={zoom} actual={actual:?} painted={bounds:?} width={border_width} color={border_color:?}"
+                );
+                if border_color == selection_color {
+                    assert!((border_width - 2.0).abs() < 0.01);
+                }
+            }
+            ui.read(|cx| {
+                let canvas = canvas.read(cx);
+                assert!(canvas.engine().keyboard_focus_visible());
+                assert!(canvas.selection().nodes.contains(&source));
+            });
         }
     }
 
@@ -1149,6 +1328,288 @@ mod tests {
                 && port.direction == PortDirection::Out
                 && port.side == Some(HandlePosition::Right)
         }));
+    }
+
+    #[gpui_kit::test]
+    fn collapsed_branch_hides_descendants_without_deleting_nodes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mut store = CanvasStore::new(Graph::new());
+        let assembly_node = store
+            .add_node(Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from("assembly.sldasm")),
+            ))
+            .unwrap();
+        add_bom_nodes(
+            &mut store,
+            assembly_node,
+            sw_file_direct_acces::Assembly {
+                name: "Root".to_owned(),
+                configuration: "Default".to_owned(),
+                configurations: vec!["Default".to_owned()],
+                properties: CustomProperties::new(),
+                components: vec![component(
+                    "Subassembly",
+                    "sub@Root",
+                    true,
+                    vec![
+                        component("Bolt", "bolt@Sub/sub@Root", false, vec![]),
+                        component(
+                            "Nested",
+                            "nested@Sub/sub@Root",
+                            true,
+                            vec![component("Plate", "plate@Nested", false, vec![])],
+                        ),
+                    ],
+                )],
+            },
+            CanvasPoint::new(300.0, 50.0),
+        )
+        .unwrap();
+        let (subassembly, bolt, nested, plate) = {
+            let nodes = &store.graph().nodes;
+            let find = |name: &str| {
+                nodes
+                    .values()
+                    .find(|node| node.data.display_name() == name)
+                    .unwrap()
+                    .id
+            };
+            (
+                find("Subassembly"),
+                find("Bolt"),
+                find("Nested"),
+                find("Plate"),
+            )
+        };
+        let store = cx.new(|_| store);
+        let renderer = jellyflow_gpui_kit::node_renderer(|_, _, _, _| gpui_kit::div().size_full());
+        let window = cx.open_window(
+            gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+            move |_, cx| {
+                jellyflow_gpui_kit::FlowCanvas::new("collapse-test", store.clone(), renderer, cx)
+            },
+        );
+        let canvas = window.root(cx).unwrap();
+        let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        ui.refresh().unwrap();
+
+        ui.update(|window, cx| {
+            canvas.update(cx, |canvas, cx| {
+                canvas.toggle_view_collapsed(subassembly, window, cx);
+                let engine = canvas.engine();
+                let view = engine.view();
+                assert!(view.is_collapsed(subassembly));
+                assert!(!view.is_node_effectively_visible(bolt));
+                assert!(!view.is_node_effectively_visible(nested));
+                assert!(!view.is_node_effectively_visible(plate));
+                assert!(view.is_node_effectively_visible(assembly_node));
+                assert_eq!(canvas.source().read(cx).node_count(), 5);
+                drop(engine);
+
+                canvas.toggle_view_collapsed(subassembly, window, cx);
+                let engine = canvas.engine();
+                let view = engine.view();
+                assert!(!view.is_collapsed(subassembly));
+                assert!(view.is_node_effectively_visible(bolt));
+                assert!(view.is_node_effectively_visible(nested));
+                assert!(view.is_node_effectively_visible(plate));
+                assert_eq!(canvas.source().read(cx).node_count(), 5);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let editor = Rc::new(RefCell::new(None));
+        let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+            let editor = editor.clone();
+            move |window, cx| {
+                let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+                *editor.borrow_mut() = Some(view.clone());
+                gpui_kit::base::Root::new(view, window, cx)
+            }
+        });
+        let editor = editor.borrow_mut().take().unwrap();
+        let window_handle = window.into();
+        let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+        ui.refresh().unwrap();
+
+        let (parent, bolt) = ui.update(|_window, cx| {
+            let editor = editor.read(cx);
+            let store = editor.entity_graph_store.clone();
+            let assembly_node = store.update(cx, |store, _| {
+                store
+                    .add_node(Node::new(
+                        "solidworks_input",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::input(PathBuf::from("assembly.sldasm")),
+                    ))
+                    .unwrap()
+            });
+            store.update(cx, |store, _| {
+                add_bom_nodes(
+                    store,
+                    assembly_node,
+                    sw_file_direct_acces::Assembly {
+                        name: "Root".to_owned(),
+                        configuration: "Default".to_owned(),
+                        configurations: vec!["Default".to_owned()],
+                        properties: CustomProperties::new(),
+                        components: vec![component(
+                            "Subassembly",
+                            "sub@Root",
+                            true,
+                            vec![component("Bolt", "bolt@Sub/sub@Root", false, vec![])],
+                        )],
+                    },
+                    CanvasPoint::new(500.0, 100.0),
+                )
+                .unwrap();
+            });
+            let (parent, bolt) = {
+                let store = store.read(cx);
+                let find = |name: &str| {
+                    store
+                        .graph()
+                        .nodes
+                        .values()
+                        .find(|node| node.data.display_name() == name)
+                        .unwrap()
+                        .id
+                };
+                (find("Subassembly"), find("Bolt"))
+            };
+            (parent, bolt)
+        });
+        ui.refresh().unwrap();
+        let position = ui.read(|cx| {
+            editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .node_screen_bounds(parent, cx)
+                .unwrap()
+                .center()
+        });
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let menu = ui.read(|cx| {
+            let editor = editor.read(cx);
+            let context_menu = editor
+                .node_context_menu
+                .as_ref()
+                .expect("context menu opens");
+            assert!(!context_menu.menu.read(cx).is_empty());
+            context_menu.menu.clone()
+        });
+        ui.update(|window, cx| {
+            assert!(menu.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        fn click(
+            ui: &mut gpui_kit::VisualTestContext,
+            position: gpui_kit::Point<gpui_kit::Pixels>,
+        ) {
+            ui.simulate_mouse_down(
+                position,
+                gpui_kit::MouseButton::Left,
+                gpui_kit::Modifiers::default(),
+            );
+            ui.simulate_mouse_up(
+                position,
+                gpui_kit::MouseButton::Left,
+                gpui_kit::Modifiers::default(),
+            );
+            ui.refresh().unwrap();
+        }
+        fn item_position(
+            ui: &mut gpui_kit::VisualTestContext,
+            window: gpui_kit::AnyWindowHandle,
+            label: &str,
+        ) -> gpui_kit::Point<gpui_kit::Pixels> {
+            ui.update_window(window, |_, window, _| {
+                gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|snapshot| snapshot.label() == Some(label))
+                    .expect("menu item is painted")
+                    .bounds()
+                    .center()
+            })
+            .unwrap()
+        }
+
+        let fold_position = item_position(&mut ui, window_handle, "Replier les enfants");
+        click(&mut ui, fold_position);
+        ui.read(|cx| {
+            let canvas = editor.read(cx).canvas.read(cx);
+            assert!(canvas.engine().view().is_collapsed(parent));
+            assert!(!canvas.engine().view().is_node_effectively_visible(bolt));
+        });
+
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let properties_position = item_position(&mut ui, window_handle, "Voir les propriétés");
+        click(&mut ui, properties_position);
+        ui.read(|cx| {
+            assert!(editor.read(cx).node_context_menu.is_none());
+        });
+        let close_position = item_position(&mut ui, window_handle, "Fermer");
+        click(&mut ui, close_position);
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Right,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let delete_position = item_position(&mut ui, window_handle, "Supprimer le nœud");
+        click(&mut ui, delete_position);
+        ui.read(|cx| {
+            let store = editor.read(cx).entity_graph_store.read(cx);
+            assert!(!store.graph().nodes.contains_key(&parent));
+            assert!(store.graph().nodes.contains_key(&bolt));
+        });
     }
 
     #[test]
