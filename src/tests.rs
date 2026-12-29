@@ -1,0 +1,940 @@
+use crate::bom::add_bom_nodes;
+use crate::editor::SwFlowEditor;
+use crate::node_data::{CustomProperties, NodeData};
+use crate::renderer::{canvas_appearance, create_node_renderer};
+use crate::workflow::{
+    branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
+    SOLIDWORKS_NODE_WIDTH,
+};
+use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
+use jellyflow::{
+    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, Graph, GraphChange,
+    GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
+};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+fn component(
+    name: &str,
+    path: &str,
+    is_assembly: bool,
+    children: Vec<sw_file_direct_acces::Component>,
+) -> sw_file_direct_acces::Component {
+    sw_file_direct_acces::Component {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        model: name.to_owned(),
+        file_path: Some(format!("C:\\components\\{name}.SLDPRT")),
+        is_assembly,
+        suppressed: false,
+        hidden: false,
+        properties: CustomProperties::new(),
+        transform: None,
+        children,
+    }
+}
+
+/// Instance whose document is chosen independently of its instance name:
+/// several instances can share one `file_name` while keeping distinct names
+/// and paths, like real SolidWorks copies of the same part.
+fn instance(
+    name: &str,
+    path: &str,
+    file_name: &str,
+    is_assembly: bool,
+    children: Vec<sw_file_direct_acces::Component>,
+) -> sw_file_direct_acces::Component {
+    sw_file_direct_acces::Component {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        model: file_name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(file_name)
+            .to_owned(),
+        file_path: Some(format!("C:\\components\\{file_name}")),
+        is_assembly,
+        suppressed: false,
+        hidden: false,
+        properties: CustomProperties::new(),
+        transform: None,
+        children,
+    }
+}
+
+#[gpui_kit::test]
+fn fixed_node_visual_size_matches_geometry_when_zoomed_out(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let source = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from("assembly.sldasm")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(Vec::new()));
+    let captured = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured.borrow_mut().push(ctx.item.screen_rect());
+        create_node_renderer()(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("zoom-size-test", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let window_handle = window.into();
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        let focus = canvas.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        })
+        .unwrap(),
+    );
+    for zoom in [1.0, 0.5, 0.25] {
+        ui.update(|window, cx| {
+            canvas.update(cx, |canvas, cx| canvas.set_zoom(zoom, None, window, cx));
+        });
+        ui.refresh().unwrap();
+        let actual = rects.borrow().last().copied().unwrap();
+        let painted = ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                    (bounds.origin.x - actual.origin.x).abs() < 1.0
+                        && (bounds.origin.y - actual.origin.y).abs() < 1.0
+                        && bounds.size.width > 50.0
+                        && bounds.size.height > 20.0
+                })
+                .map(|quad| {
+                    (
+                        quad.bounds.map(|value| value.as_f32() / scale),
+                        quad.border_widths.top.as_f32() / scale,
+                        quad.border_color,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(!painted.is_empty());
+        let selection_color = ui.read(|cx| canvas.read(cx).appearance().theme.edge_selected);
+        for (bounds, border_width, border_color) in painted {
+            assert!(
+                (bounds.origin.x - actual.origin.x).abs() < 0.01
+                    && (bounds.origin.y - actual.origin.y).abs() < 0.01
+                    && (bounds.size.width - actual.size.width).abs() < 0.01
+                    && (bounds.size.height - actual.size.height).abs() < 0.01,
+                "zoom={zoom} actual={actual:?} painted={bounds:?} width={border_width} color={border_color:?}"
+            );
+            if border_color == selection_color {
+                assert!((border_width - 2.0).abs() < 0.01);
+            }
+        }
+        ui.read(|cx| {
+            let canvas = canvas.read(cx);
+            assert!(canvas.engine().keyboard_focus_visible());
+            assert!(canvas.selection().nodes.contains(&source));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let source = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from("assembly.sldasm")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let target = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(600.0, 100.0),
+                NodeData::Operation {
+                    label: "STEP".to_owned(),
+                    source_path: PathBuf::from("assembly.sldasm"),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == source && port.key == OUTPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == target && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+
+    store
+        .transaction(|transaction| {
+            transaction.add_edge(Edge::between_ports(
+                source,
+                source_port,
+                target,
+                target_port,
+            ))
+        })
+        .unwrap();
+    let edge = store.graph().edges.values().next().unwrap().id;
+    let store = cx.new(|_| store);
+    let rect = Rc::new(RefCell::new(ViewRect::default()));
+    let captured = rect.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        *captured.borrow_mut() = ctx.item.screen_rect();
+        create_node_renderer()(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        |_, cx| jellyflow_gpui_kit::FlowCanvas::new("zoom-test", store.clone(), renderer, cx),
+    );
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let initial = *rect.borrow();
+    assert!((initial.size.width - SOLIDWORKS_NODE_WIDTH).abs() < 0.01);
+    ui.read(|cx| {
+        let canvas = canvas.read(cx);
+        let engine = canvas.engine();
+        let source_output = engine.view().port_geometry(source_port).unwrap();
+        let target_input = engine.view().port_geometry(target_port).unwrap();
+
+        assert_eq!(source_output.anchor.position, HandlePosition::Right);
+        assert_eq!(target_input.anchor.position, HandlePosition::Left);
+        assert!(source_output.rect_in_node.origin.x > 0.0);
+        assert!(
+            source_output.rect_in_node.origin.x + source_output.rect_in_node.size.width
+                <= SOLIDWORKS_NODE_WIDTH
+        );
+        assert!(target_input.rect_in_node.origin.x >= 0.0);
+        assert!(
+            target_input.rect_in_node.origin.x + target_input.rect_in_node.size.width
+                <= OPERATION_NODE_WIDTH
+        );
+        assert!(engine.view().edge_route(edge).is_some());
+    });
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| canvas.set_zoom(2.0, None, window, cx));
+    });
+    ui.refresh().unwrap();
+    let zoomed = *rect.borrow();
+    assert!((zoomed.size.width - initial.size.width * 2.0).abs() < 0.01);
+    assert!((zoomed.size.height - initial.size.height * 2.0).abs() < 0.01);
+}
+
+#[test]
+fn workflow_nodes_have_left_input_and_right_output_ports() {
+    let mut store = CanvasStore::new(Graph::new());
+    let node = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::Operation {
+                    label: "STEP".to_owned(),
+                    source_path: PathBuf::from("assembly.sldasm"),
+                },
+            ),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let ports: Vec<_> = store.graph().node_ports(node).collect();
+    assert_eq!(ports.len(), 2);
+    assert!(ports.iter().any(|port| {
+        port.key == INPUT_PORT_KEY
+            && port.direction == PortDirection::In
+            && port.side == Some(HandlePosition::Left)
+    }));
+    assert!(ports.iter().any(|port| {
+        port.key == OUTPUT_PORT_KEY
+            && port.direction == PortDirection::Out
+            && port.side == Some(HandlePosition::Right)
+    }));
+}
+
+#[gpui_kit::test]
+fn collapsed_branch_hides_descendants_without_deleting_nodes(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        sw_file_direct_acces::Assembly {
+            name: "Root".to_owned(),
+            configuration: "Default".to_owned(),
+            configurations: vec!["Default".to_owned()],
+            properties: CustomProperties::new(),
+            components: vec![component(
+                "Subassembly",
+                "sub@Root",
+                true,
+                vec![
+                    component("Bolt", "bolt@Sub/sub@Root", false, vec![]),
+                    component(
+                        "Nested",
+                        "nested@Sub/sub@Root",
+                        true,
+                        vec![component("Plate", "plate@Nested", false, vec![])],
+                    ),
+                ],
+            )],
+        },
+        CanvasPoint::new(300.0, 50.0),
+    )
+    .unwrap();
+    let (subassembly, bolt, nested, plate) = {
+        let nodes = &store.graph().nodes;
+        let find = |name: &str| {
+            nodes
+                .values()
+                .find(|node| node.data.display_name() == name)
+                .unwrap()
+                .id
+        };
+        (
+            find("Subassembly"),
+            find("Bolt"),
+            find("Nested"),
+            find("Plate"),
+        )
+    };
+    let store = cx.new(|_| store);
+    let renderer = jellyflow_gpui_kit::node_renderer(|_, _, _, _| gpui_kit::div().size_full());
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("collapse-test", store.clone(), renderer, cx)
+        },
+    );
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            canvas.toggle_view_collapsed(subassembly, window, cx);
+            let engine = canvas.engine();
+            let view = engine.view();
+            assert!(view.is_collapsed(subassembly));
+            assert!(!view.is_node_effectively_visible(bolt));
+            assert!(!view.is_node_effectively_visible(nested));
+            assert!(!view.is_node_effectively_visible(plate));
+            assert!(view.is_node_effectively_visible(assembly_node));
+            assert_eq!(canvas.source().read(cx).node_count(), 5);
+            drop(engine);
+
+            canvas.toggle_view_collapsed(subassembly, window, cx);
+            let engine = canvas.engine();
+            let view = engine.view();
+            assert!(!view.is_collapsed(subassembly));
+            assert!(view.is_node_effectively_visible(bolt));
+            assert!(view.is_node_effectively_visible(nested));
+            assert!(view.is_node_effectively_visible(plate));
+            assert_eq!(canvas.source().read(cx).node_count(), 5);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn node_context_menu_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let (parent, bolt) = ui.update(|_window, cx| {
+        let editor = editor.read(cx);
+        let store = editor.entity_graph_store.clone();
+        let assembly_node = store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("assembly.sldasm")),
+                ))
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                assembly_node,
+                sw_file_direct_acces::Assembly {
+                    name: "Root".to_owned(),
+                    configuration: "Default".to_owned(),
+                    configurations: vec!["Default".to_owned()],
+                    properties: CustomProperties::new(),
+                    components: vec![component(
+                        "Subassembly",
+                        "sub@Root",
+                        true,
+                        vec![component("Bolt", "bolt@Sub/sub@Root", false, vec![])],
+                    )],
+                },
+                CanvasPoint::new(500.0, 100.0),
+            )
+            .unwrap();
+        });
+        let (parent, bolt) = {
+            let store = store.read(cx);
+            let find = |name: &str| {
+                store
+                    .graph()
+                    .nodes
+                    .values()
+                    .find(|node| node.data.display_name() == name)
+                    .unwrap()
+                    .id
+            };
+            (find("Subassembly"), find("Bolt"))
+        };
+        (parent, bolt)
+    });
+    ui.refresh().unwrap();
+    let position = ui.read(|cx| {
+        editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(parent, cx)
+            .unwrap()
+            .center()
+    });
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let menu = ui.read(|cx| {
+        let editor = editor.read(cx);
+        let context_menu = editor
+            .node_context_menu
+            .as_ref()
+            .expect("context menu opens");
+        assert!(!context_menu.menu.read(cx).is_empty());
+        context_menu.menu.clone()
+    });
+    ui.update(|window, cx| {
+        assert!(menu.read(cx).focus_handle(cx).is_focused(window));
+    });
+
+    fn click(
+        ui: &mut gpui_kit::VisualTestContext,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+    }
+    fn item_position(
+        ui: &mut gpui_kit::VisualTestContext,
+        window: gpui_kit::AnyWindowHandle,
+        label: &str,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        ui.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some(label))
+                .expect("menu item is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap()
+    }
+
+    let fold_position = item_position(&mut ui, window_handle, "Replier les enfants");
+    click(&mut ui, fold_position);
+    ui.read(|cx| {
+        let canvas = editor.read(cx).canvas.read(cx);
+        assert!(canvas.engine().view().is_collapsed(parent));
+        assert!(!canvas.engine().view().is_node_effectively_visible(bolt));
+    });
+
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let properties_position = item_position(&mut ui, window_handle, "Voir les propriétés");
+    click(&mut ui, properties_position);
+    ui.read(|cx| {
+        assert!(editor.read(cx).node_context_menu.is_none());
+    });
+    let close_position = item_position(&mut ui, window_handle, "Fermer");
+    click(&mut ui, close_position);
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let delete_position = item_position(&mut ui, window_handle, "Supprimer le nœud");
+    click(&mut ui, delete_position);
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        // The whole lineage goes, not just the clicked node.
+        assert!(!store.graph().nodes.contains_key(&parent));
+        assert!(!store.graph().nodes.contains_key(&bolt));
+    });
+
+    // Ctrl+Z restores the whole lineage in one step. No explicit focus
+    // here: deleting from the context menu must restore focus itself,
+    // otherwise the keystroke has no dispatch target once the menu closes.
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        assert!(store.graph().nodes.contains_key(&parent));
+        assert!(store.graph().nodes.contains_key(&bolt));
+    });
+
+    // Ctrl+Shift+Z re-deletes it.
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-shift-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        assert!(!store.graph().nodes.contains_key(&parent));
+        assert!(!store.graph().nodes.contains_key(&bolt));
+    });
+}
+
+#[test]
+fn bom_nodes_preserve_nested_hierarchy() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint { x: 0.0, y: 0.0 },
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+    let assembly = sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![component(
+            "Subassembly",
+            "sub@Root",
+            true,
+            vec![
+                component("Bolt", "bolt@Sub/sub@Root", false, vec![]),
+                component(
+                    "Nested",
+                    "nested@Sub/sub@Root",
+                    true,
+                    vec![component(
+                        "Plate",
+                        "plate@Nested/nested@Sub/sub@Root",
+                        false,
+                        vec![],
+                    )],
+                ),
+            ],
+        )],
+    };
+
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        assembly,
+        CanvasPoint { x: 300.0, y: 50.0 },
+    )
+    .unwrap();
+
+    let graph = store.graph();
+
+    assert_eq!(graph.nodes.len(), 5);
+    assert!(graph.edges.is_empty());
+    let nodes: Vec<_> = graph
+        .nodes
+        .values()
+        .filter(|node| matches!(node.data, NodeData::BomComponent { .. }))
+        .collect();
+    assert!(nodes.iter().all(|node| node.branch_parent.is_some()));
+    let subassembly = nodes
+        .iter()
+        .find(|node| node.data.display_name() == "Subassembly")
+        .unwrap();
+    assert_eq!(subassembly.branch_parent, Some(assembly_node));
+    let nested = nodes
+        .iter()
+        .find(|node| node.data.display_name() == "Nested")
+        .unwrap();
+    assert_eq!(nested.branch_parent, Some(subassembly.id));
+    assert_eq!(
+        nested.pos.x,
+        300.0 + 1.0 * (BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP)
+    );
+    let plate = nodes
+        .iter()
+        .find(|node| node.data.display_name() == "Plate")
+        .unwrap();
+    assert_eq!(plate.branch_parent, Some(nested.id));
+    assert_eq!(
+        plate.pos.x,
+        300.0 + 2.0 * (BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP)
+    );
+    assert!(nodes.iter().all(|node| {
+        matches!(
+            node.branch_connector,
+            Some(BranchConnectorStyle {
+                route: Some(EdgeRoute::ForkSpine { .. }),
+                ..
+            })
+        )
+    }));
+}
+
+#[test]
+fn bom_nodes_group_identical_siblings_with_quantity() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint { x: 0.0, y: 0.0 },
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+
+    let plates = |parent_path: &str| {
+        vec![
+            instance(
+                "plate-1",
+                &format!("plate-1@{parent_path}"),
+                "plate.SLDPRT",
+                false,
+                vec![],
+            ),
+            instance(
+                "plate-2",
+                &format!("plate-2@{parent_path}"),
+                "plate.SLDPRT",
+                false,
+                vec![],
+            ),
+        ]
+    };
+    let mut hidden_bolt = instance("bolt-3", "bolt-3@Root", "bolt.SLDPRT", false, vec![]);
+    hidden_bolt.hidden = true;
+
+    let assembly = sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![
+            instance("bolt-1", "bolt-1@Root", "bolt.SLDPRT", false, vec![]),
+            instance("bolt-2", "bolt-2@Root", "bolt.SLDPRT", false, vec![]),
+            hidden_bolt,
+            instance("sub-1", "sub-1@Root", "sub.SLDASM", true, plates("sub-1@Root")),
+            instance("sub-2", "sub-2@Root", "sub.SLDASM", true, plates("sub-2@Root")),
+        ],
+    };
+
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        assembly,
+        CanvasPoint { x: 300.0, y: 50.0 },
+    )
+    .unwrap();
+
+    let graph = store.graph();
+    // One input node + one node per group of identical siblings: bolt ×2,
+    // hidden bolt ×1, sub ×2, and plate ×2 under the sub.
+    assert_eq!(graph.nodes.len(), 5);
+
+    struct Entry {
+        id: NodeId,
+        name: String,
+        quantity: u32,
+        hidden: bool,
+        parent: Option<NodeId>,
+        x: f32,
+    }
+    let entries: Vec<Entry> = graph
+        .nodes
+        .values()
+        .filter(|node| matches!(node.data, NodeData::BomComponent { .. }))
+        .map(|node| match &node.data {
+            NodeData::BomComponent {
+                quantity, hidden, ..
+            } => Entry {
+                id: node.id,
+                name: node.data.display_name(),
+                quantity: *quantity,
+                hidden: *hidden,
+                parent: node.branch_parent,
+                x: node.pos.x,
+            },
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(entries.len(), 4);
+
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("missing node {name}"))
+    };
+
+    // Identical siblings merge into one node carrying the quantity, even
+    // when their instance names and paths differ.
+    let bolt = find("bolt-1");
+    assert_eq!(bolt.quantity, 2);
+    assert_eq!(bolt.parent, Some(assembly_node));
+    assert!(!bolt.hidden);
+
+    // A different state (hidden) keeps a separate node.
+    let hidden = find("bolt-3");
+    assert_eq!(hidden.quantity, 1);
+    assert!(hidden.hidden);
+    assert_eq!(hidden.parent, Some(assembly_node));
+
+    // Grouped subassemblies keep their own children: the arborescence is
+    // preserved level by level, not flattened into a single list.
+    let sub = find("sub-1");
+    assert_eq!(sub.quantity, 2);
+    assert_eq!(sub.parent, Some(assembly_node));
+    let plate = find("plate-1");
+    assert_eq!(plate.quantity, 2);
+    assert_eq!(plate.parent, Some(sub.id));
+
+    // Depths, and therefore x positions, still reflect the tree: top-level
+    // components sit at depth 0, their children one level deeper.
+    let depth_x = |depth: usize| 300.0 + depth as f32 * (BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP);
+    assert_eq!(bolt.x, depth_x(0));
+    assert_eq!(sub.x, depth_x(0));
+    assert_eq!(plate.x, depth_x(1));
+
+    // Merged instances no longer exist as separate nodes.
+    for merged in ["bolt-2", "sub-2", "plate-2"] {
+        assert!(
+            entries.iter().all(|entry| entry.name != merged),
+            "{merged} should have been grouped"
+        );
+    }
+}
+
+#[test]
+fn deleting_a_node_removes_its_whole_lineage_in_one_undoable_step() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint { x: 0.0, y: 0.0 },
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        sw_file_direct_acces::Assembly {
+            name: "Root".to_owned(),
+            configuration: "Default".to_owned(),
+            configurations: vec!["Default".to_owned()],
+            properties: CustomProperties::new(),
+            components: vec![component(
+                "Subassembly",
+                "sub@Root",
+                true,
+                vec![
+                    component("Bolt", "bolt@Sub/sub@Root", false, vec![]),
+                    component(
+                        "Nested",
+                        "nested@Sub/sub@Root",
+                        true,
+                        vec![component(
+                            "Plate",
+                            "plate@Nested/nested@Sub/sub@Root",
+                            false,
+                            vec![],
+                        )],
+                    ),
+                ],
+            )],
+        },
+        CanvasPoint { x: 300.0, y: 50.0 },
+    )
+    .unwrap();
+
+    let find = |store: &CanvasStore, name: &str| {
+        store
+            .graph()
+            .nodes
+            .values()
+            .find(|node| node.data.display_name() == name)
+            .unwrap()
+            .id
+    };
+    let (subassembly, bolt, nested, plate) = (
+        find(&store, "Subassembly"),
+        find(&store, "Bolt"),
+        find(&store, "Nested"),
+        find(&store, "Plate"),
+    );
+
+    // The lineage covers the node and every descendant, nothing else.
+    let lineage = branch_lineage(store.graph(), subassembly);
+    assert_eq!(lineage.len(), 4);
+    assert!(lineage.contains(&bolt));
+    assert!(lineage.contains(&nested));
+    assert!(lineage.contains(&plate));
+    assert!(!lineage.contains(&assembly_node));
+
+    // One change deletes the whole subtree.
+    store
+        .apply_changes(&[GraphChange::Delete {
+            nodes: lineage,
+            edges: Vec::new(),
+        }])
+        .unwrap();
+    assert_eq!(store.graph().nodes.len(), 1);
+    assert!(store.graph().nodes.contains_key(&assembly_node));
+
+    // One undo restores the entire subtree, branch links included.
+    assert!(store.can_undo());
+    assert!(store.undo());
+    assert_eq!(store.graph().nodes.len(), 5);
+    {
+        let graph = store.graph();
+        let restored = |name: &str| {
+            graph
+                .nodes
+                .values()
+                .find(|node| node.data.display_name() == name)
+                .unwrap()
+        };
+        assert_eq!(
+            restored("Subassembly").branch_parent,
+            Some(assembly_node)
+        );
+        assert_eq!(
+            restored("Bolt").branch_parent,
+            Some(restored("Subassembly").id)
+        );
+        assert_eq!(
+            restored("Nested").branch_parent,
+            Some(restored("Subassembly").id)
+        );
+        assert_eq!(
+            restored("Plate").branch_parent,
+            Some(restored("Nested").id)
+        );
+    }
+
+    // Redo deletes the lineage again.
+    assert!(store.can_redo());
+    assert!(store.redo());
+    assert_eq!(store.graph().nodes.len(), 1);
+}

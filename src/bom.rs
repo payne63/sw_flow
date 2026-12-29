@@ -1,0 +1,190 @@
+use crate::node_data::NodeData;
+use crate::workflow::{
+    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
+};
+use jellyflow::*;
+use std::collections::HashMap;
+
+#[derive(Clone)]
+struct BomLayoutNode {
+    component: sw_file_direct_acces::Component,
+    quantity: u32,
+    depth: usize,
+    x: f32,
+    y: f32,
+    parent_index: Option<usize>,
+    sibling_order: i64,
+    has_children: bool,
+    child_indices: Vec<usize>,
+}
+
+/// Identity shared by instances of the same document: the normalized file
+/// path when known, else the model name, else the instance name. The instance
+/// path and placement are ignored on purpose — they differ between copies of
+/// the same part. Suppressed or hidden instances keep a separate identity so
+/// their state stays visible on its own node.
+fn identity_key(component: &sw_file_direct_acces::Component) -> String {
+    let document = component
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| path.replace('/', "\\").to_lowercase())
+        .or_else(|| {
+            let model = component.model.trim();
+            (!model.is_empty()).then(|| model.to_lowercase())
+        })
+        .or_else(|| {
+            let name = component.name.trim();
+            (!name.is_empty()).then(|| name.to_lowercase())
+        })
+        .unwrap_or_else(|| component.path.clone());
+    format!(
+        "{document}|suppressed={}|hidden={}",
+        component.suppressed, component.hidden
+    )
+}
+
+/// Group identical siblings into one entry per distinct document, keeping the
+/// order of first occurrence. Each entry pairs one representative component
+/// with its instance count; only the representative's own children are kept,
+/// so the assembly arborescence is preserved level by level — this is not a
+/// flat, fully summed list.
+fn group_identical_children(
+    children: Vec<sw_file_direct_acces::Component>,
+) -> Vec<(sw_file_direct_acces::Component, u32)> {
+    let mut groups: Vec<(sw_file_direct_acces::Component, u32)> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    for child in children {
+        let key = identity_key(&child);
+        match index_by_key.get(&key) {
+            Some(&index) => groups[index].1 += 1,
+            None => {
+                index_by_key.insert(key, groups.len());
+                groups.push((child, 1));
+            }
+        }
+    }
+    groups
+}
+
+fn layout_bom(
+    components: Vec<sw_file_direct_acces::Component>,
+    origin: CanvasPoint,
+) -> Vec<BomLayoutNode> {
+    fn collect(
+        component: sw_file_direct_acces::Component,
+        quantity: u32,
+        depth: usize,
+        parent_index: Option<usize>,
+        sibling_order: i64,
+        nodes: &mut Vec<BomLayoutNode>,
+    ) -> usize {
+        let index = nodes.len();
+        let children = group_identical_children(component.children.clone());
+        let has_children = !children.is_empty();
+        nodes.push(BomLayoutNode {
+            component,
+            quantity,
+            depth,
+            x: 0.0,
+            y: 0.0,
+            parent_index,
+            sibling_order,
+            has_children,
+            child_indices: Vec::new(),
+        });
+        nodes[index].child_indices = children
+            .into_iter()
+            .enumerate()
+            .map(|(order, (child, child_quantity))| {
+                collect(child, child_quantity, depth + 1, Some(index), order as i64, nodes)
+            })
+            .collect();
+        index
+    }
+
+    let mut nodes = Vec::new();
+    let mut roots = Vec::new();
+    for (order, (component, quantity)) in
+        group_identical_children(components).into_iter().enumerate()
+    {
+        roots.push(collect(component, quantity, 0, None, order as i64, &mut nodes));
+    }
+    let mut next_y = origin.y;
+    for root in roots {
+        layout_subtree(&mut nodes, root, origin.x, &mut next_y);
+    }
+    nodes
+}
+
+fn layout_subtree(
+    nodes: &mut [BomLayoutNode],
+    index: usize,
+    origin_x: f32,
+    next_y: &mut f32,
+) -> f32 {
+    nodes[index].x = origin_x + nodes[index].depth as f32 * (BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP);
+    let child_indices = nodes[index].child_indices.clone();
+    if !nodes[index].has_children {
+        nodes[index].y = *next_y;
+        *next_y += BOM_NODE_HEIGHT + BOM_VERTICAL_GAP;
+    } else {
+        let mut child_y = Vec::with_capacity(child_indices.len());
+        for child in child_indices {
+            child_y.push(layout_subtree(nodes, child, origin_x, next_y));
+        }
+        nodes[index].y = (child_y.first().copied().unwrap_or(*next_y)
+            + child_y.last().copied().unwrap_or(*next_y))
+            / 2.0;
+    }
+    nodes[index].y
+}
+
+fn component_to_node_data(
+    component: sw_file_direct_acces::Component,
+    quantity: u32,
+) -> NodeData {
+    NodeData::BomComponent {
+        name: component.name,
+        path: component.path,
+        file_path: component.file_path,
+        is_assembly: component.is_assembly,
+        suppressed: component.suppressed,
+        hidden: component.hidden,
+        quantity,
+        properties: component.properties,
+    }
+}
+
+pub(crate) fn add_bom_nodes(
+    store: &mut CanvasStore,
+    assembly_node: NodeId,
+    assembly: sw_file_direct_acces::Assembly,
+    origin: CanvasPoint,
+) -> Result<(), StoreError> {
+    let layout = layout_bom(assembly.components, origin);
+    store.transaction(|transaction| {
+        let mut node_ids = Vec::with_capacity(layout.len());
+        for item in &layout {
+            let parent = item
+                .parent_index
+                .map(|index| node_ids[index])
+                .unwrap_or(assembly_node);
+            let node = Node::new(
+                "bom_component",
+                CanvasPoint {
+                    x: item.x,
+                    y: item.y,
+                },
+                component_to_node_data(item.component.clone(), item.quantity),
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
+            .with_branch_parent(parent, item.sibling_order)
+            .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
+            let node_id = transaction.add_node_with_ports(node, workflow_ports(NodeId::new()))?;
+            node_ids.push(node_id);
+        }
+        Ok(())
+    })
+}
