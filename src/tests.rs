@@ -1,6 +1,7 @@
 use crate::bom::add_bom_nodes;
-use crate::editor::{SwFlowEditor, format_measure, search_nodes};
+use crate::editor::{SwFlowEditor, format_measure, search_nodes, show_load_error_dialog};
 use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
+use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
     branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore,
@@ -9,8 +10,8 @@ use crate::workflow::{
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
-    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, EmphasisMode, Graph, GraphChange,
-    GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
+    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
+    GraphChange, GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -1645,4 +1646,310 @@ fn delete_key_removes_whole_lineage_like_the_selection_bar_button(
         assert_eq!(editor.search_input.read(cx).value().as_str(), "ab");
     });
     nodes_present(&ui, true);
+}
+
+#[test]
+fn graph_json_round_trip_preserves_the_whole_graph() {
+    let mut store = CanvasStore::new(Graph::new());
+    let input = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from("assembly.sldasm")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    // Properties and sheet-metal facts ride along inside NodeData.
+    store
+        .update_node_data(input, |data| {
+            let mut properties = CustomProperties::new();
+            properties.insert("Matériau".to_owned(), Some("Acier".to_owned()));
+            data.set_properties(properties);
+            data.set_sheet_metal(sw_file_direct_acces::SheetMetalInfo {
+                is_sheet_metal: true,
+                thickness: Some(2.0),
+                bends: Some(1),
+                flat_bounds: Some(sw_file_direct_acces::FlatBounds {
+                    length: 164.1,
+                    width: 129.0,
+                }),
+            });
+        })
+        .unwrap();
+    add_bom_nodes(
+        &mut store,
+        input,
+        sw_file_direct_acces::Assembly {
+            name: "Root".to_owned(),
+            configuration: "Default".to_owned(),
+            configurations: vec!["Default".to_owned()],
+            properties: CustomProperties::new(),
+            components: vec![component(
+                "Subassembly",
+                "sub@Root",
+                true,
+                vec![component("Bolt", "bolt@Sub/sub@Root", false, vec![])],
+            )],
+        },
+        CanvasPoint::new(500.0, 100.0),
+    )
+    .unwrap();
+    // An operation node wired from the input's orange port.
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(900.0, 100.0),
+                NodeData::Operation {
+                    label: "STEP".to_owned(),
+                    source_paths: vec![PathBuf::from("assembly.sldasm")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == input && port.key == OPERATION_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == operation && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    store
+        .transaction(|transaction| {
+            transaction.add_edge(
+                Edge::between_ports(input, source_port, operation, target_port)
+                    .with_kind(EdgeKind::Flow),
+            )
+        })
+        .unwrap();
+
+    let path = std::env::temp_dir().join(format!("sw_flow_round_trip_{}.json", std::process::id()));
+    save_graph_to_path(&store, Some(jellyflow::ViewState::default()), &path).unwrap();
+    let saved = load_graph_from_path(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+
+    assert!(saved.view().is_some());
+    assert_eq!(&saved.into_graph(), store.graph());
+}
+
+#[test]
+fn load_graph_rejects_foreign_newer_and_corrupt_files() {
+    let dir = std::env::temp_dir();
+    let base = format!("sw_flow_reject_{}", std::process::id());
+    let valid = dir.join(format!("{base}_valid.json"));
+    let foreign = dir.join(format!("{base}_foreign.json"));
+    let newer = dir.join(format!("{base}_newer.json"));
+    let corrupt = dir.join(format!("{base}_corrupt.json"));
+
+    let store = CanvasStore::new(Graph::new());
+    save_graph_to_path(&store, None, &valid).unwrap();
+    let json = std::fs::read_to_string(&valid).unwrap();
+
+    // The unmodified file loads; each tampered variant is refused.
+    assert!(load_graph_from_path(&valid).is_ok());
+    std::fs::write(&foreign, json.replacen("sw_flow-graph", "other-app", 1)).unwrap();
+    assert!(load_graph_from_path(&foreign).is_err());
+    std::fs::write(&newer, json.replacen("\"version\": 1", "\"version\": 99", 1)).unwrap();
+    assert!(load_graph_from_path(&newer).is_err());
+    std::fs::write(&corrupt, "not json at all").unwrap();
+    assert!(load_graph_from_path(&corrupt).is_err());
+
+    for path in [&valid, &foreign, &newer, &corrupt] {
+        std::fs::remove_file(path).ok();
+    }
+}
+
+#[test]
+fn load_error_messages_explain_the_problem() {
+    let dir = std::env::temp_dir();
+    let base = format!("sw_flow_err_msg_{}", std::process::id());
+    let valid = dir.join(format!("{base}_valid.json"));
+    let foreign = dir.join(format!("{base}_foreign.json"));
+    let newer = dir.join(format!("{base}_newer.json"));
+
+    let store = CanvasStore::new(Graph::new());
+    save_graph_to_path(&store, None, &valid).unwrap();
+    let json = std::fs::read_to_string(&valid).unwrap();
+
+    // A foreign file says it is not a sw_flow save.
+    std::fs::write(&foreign, json.replacen("sw_flow-graph", "other-app", 1)).unwrap();
+    let error = load_graph_from_path(&foreign).unwrap_err();
+    assert!(error.contains("sauvegarde sw_flow"), "{error}");
+
+    // A version mismatch names both versions so the user understands.
+    std::fs::write(&newer, json.replacen("\"version\": 1", "\"version\": 99", 1)).unwrap();
+    let error = load_graph_from_path(&newer).unwrap_err();
+    assert!(error.contains("version 99"), "{error}");
+    assert!(error.contains("version 1"), "{error}");
+
+    for path in [&valid, &foreign, &newer] {
+        std::fs::remove_file(path).ok();
+    }
+}
+
+#[gpui_kit::test]
+fn load_error_dialog_shows_the_reason(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let _editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    ui.update(|window, cx| {
+        show_load_error_dialog(
+            window,
+            cx,
+            "Version de sauvegarde inattendue : ce fichier est en version 99.".to_owned(),
+        );
+    });
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let closable = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(closable, "the error dialog paints its Fermer button");
+}
+
+#[gpui_kit::test]
+fn loading_a_saved_graph_replaces_the_canvas_content(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    // Build a graph in the editor's store and save it to a temp file.
+    let path = ui.update(|_window, cx| {
+        let (store, canvas) = {
+            let editor = editor.read(cx);
+            (editor.entity_graph_store.clone(), editor.canvas.clone())
+        };
+        store.update(cx, |store, _| {
+            let input = store
+                .add_node_with_ports(
+                    Node::new(
+                        "solidworks_input",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::input(PathBuf::from("piece.SLDPRT")),
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        SOLIDWORKS_NODE_WIDTH,
+                        SOLIDWORKS_NODE_HEIGHT,
+                    )),
+                    file_node_ports(NodeId::new()),
+                )
+                .unwrap();
+            add_bom_nodes(
+                store,
+                input,
+                sw_file_direct_acces::Assembly {
+                    name: "Root".to_owned(),
+                    configuration: "Default".to_owned(),
+                    configurations: vec!["Default".to_owned()],
+                    properties: CustomProperties::new(),
+                    components: vec![component("Bolt", "bolt@Root", false, vec![])],
+                },
+                CanvasPoint::new(500.0, 100.0),
+            )
+            .unwrap();
+        });
+        let saved = {
+            let store = store.read(cx);
+            SavedGraph::new(store.graph().clone(), canvas.read(cx).save_view_state())
+        };
+        let path =
+            std::env::temp_dir().join(format!("sw_flow_ui_load_{}.json", std::process::id()));
+        std::fs::write(&path, saved.to_json().unwrap()).unwrap();
+        path
+    });
+    ui.refresh().unwrap();
+
+    // Replace the canvas content with something else entirely.
+    ui.update(|_window, cx| {
+        let store = {
+            let editor = editor.read(cx);
+            editor.entity_graph_store.clone()
+        };
+        store.update(cx, |store, cx| {
+            store.replace_graph(Graph::new()).unwrap();
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(0.0, 0.0),
+                    NodeData::input(PathBuf::from("other.SLDPRT")),
+                ))
+                .unwrap();
+            cx.notify();
+        });
+    });
+    ui.refresh().unwrap();
+
+    // Load the save file through the same path the strip button uses.
+    let saved = load_graph_from_path(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.replace_with_loaded_graph(saved, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let editor = editor.read(cx);
+        let store = editor.entity_graph_store.read(cx);
+        let names: Vec<String> = store
+            .graph()
+            .nodes
+            .values()
+            .map(|node| node.data.display_name())
+            .collect();
+        assert!(names.contains(&"piece.SLDPRT".to_owned()), "names: {names:?}");
+        assert!(names.contains(&"Bolt".to_owned()), "names: {names:?}");
+        assert!(
+            !names.contains(&"other.SLDPRT".to_owned()),
+            "names: {names:?}"
+        );
+        // replace_graph purged the undo history, and the search field was
+        // cleared so no stale filter hides the loaded nodes.
+        assert!(!store.can_undo());
+        assert_eq!(editor.search_input.read(cx).value().as_str(), "");
+    });
 }

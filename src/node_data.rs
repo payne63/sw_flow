@@ -1,8 +1,9 @@
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use sw_file_direct_acces::SheetMetalInfo;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum NodeData {
     SolidWorksInput {
         path: PathBuf,
@@ -218,7 +219,7 @@ impl OperationKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SolidWorksFileKind {
     Part,
     Drawing,

@@ -6897,6 +6897,7 @@ dependencies = [
  "flate2",
  "memchr",
  "quick-xml 0.37.5",
+ "serde",
 ]
 
 [[package]]
@@ -6906,6 +6907,8 @@ dependencies = [
  "gpui-kit",
  "jellyflow",
  "jellyflow-gpui-kit",
+ "serde",
+ "serde_json",
  "solidworks-automation",
  "sw-file-direct-acces",
 ]

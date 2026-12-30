@@ -1,6 +1,7 @@
 mod bom;
 mod editor;
 mod node_data;
+mod persistence;
 mod renderer;
 mod workflow;
 

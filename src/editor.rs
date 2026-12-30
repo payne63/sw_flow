@@ -1,5 +1,6 @@
 use crate::bom::add_bom_nodes;
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
+use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
     branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore,
@@ -17,7 +18,9 @@ use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
@@ -49,6 +52,16 @@ struct Redo;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
 struct DeleteSelection;
+
+/// Triggered by the "Sauvegarder graph…" button of the top strip.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = sw_flow, no_json, no_register)]
+struct SaveGraph;
+
+/// Triggered by the "Charger graph…" button of the top strip.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = sw_flow, no_json, no_register)]
+struct LoadGraph;
 
 /// Actions offered by the selection bar, mirroring the study-canvas demo's
 /// `StudyAction` rows.
@@ -169,6 +182,21 @@ fn node_properties_content(
                 .is_sheet_metal
                 .then(|| sheet_metal_content(&sheet_metal)),
         )
+}
+
+/// Error dialog shown when a graph file cannot be loaded (unreadable file,
+/// foreign format, unexpected save version, corrupt JSON, invalid graph):
+/// the user sees the reason instead of a silent console log.
+pub(crate) fn show_load_error_dialog(window: &mut Window, cx: &mut App, message: String) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title("Impossible de charger le graphe")
+            .child(DialogContent::new().child(div().child(message.clone())))
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button: Button| button.label("Fermer"))),
+            )
+    });
 }
 
 impl SwFlowEditor {
@@ -715,6 +743,174 @@ impl SwFlowEditor {
         .detach();
     }
 
+    /// The "Sauvegarder graph…" strip button: native save dialog, then the
+    /// graph and view state are serialized on the foreground and written
+    /// off it, like `import_file` reads.
+    fn save_graph(&mut self, _: &SaveGraph, _window: &mut Window, cx: &mut Context<Self>) {
+        let directory = std::env::current_dir().unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some("graph.json"));
+        let host = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            // Snapshot and serialize on the foreground; the background task
+            // only writes the payload, so nothing non-Send crosses over.
+            let payload = host.upgrade().and_then(|this| {
+                this.update(cx, |this, cx| {
+                    let store = this.entity_graph_store.read(cx);
+                    let saved = SavedGraph::new(
+                        store.graph().clone(),
+                        this.canvas.read(cx).save_view_state(),
+                    );
+                    saved.to_json().ok()
+                })
+            });
+            let Some(json) = payload else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&path, json).map_err(|error| error.to_string()) })
+                .await;
+            if let Err(error) = result {
+                eprintln!("Impossible de sauvegarder le graphe: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// The "Charger graph…" strip button: native open dialog, then the file
+    /// is read and validated off the foreground thread. The window-spawned
+    /// task keeps a window context, which the confirmation dialog and the
+    /// view-state restore need.
+    fn load_graph(&mut self, _: &LoadGraph, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Charger un graphe".into()),
+        });
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = receiver.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { load_graph_from_path(&path) })
+                    .await;
+                let saved = match result {
+                    Ok(saved) => saved,
+                    Err(error) => {
+                        eprintln!("Impossible de charger le graphe: {error}");
+                        let _ = cx.update(|window, cx| {
+                            show_load_error_dialog(window, cx, error);
+                        });
+                        return;
+                    }
+                };
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.apply_loaded_graph(saved, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Apply a loaded save file. When the canvas already holds nodes, ask
+    /// for confirmation first: replacing purges the undo/redo history.
+    fn apply_loaded_graph(
+        &mut self,
+        saved: SavedGraph,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_empty = self.entity_graph_store.read(cx).graph().nodes.is_empty();
+        if is_empty {
+            self.replace_with_loaded_graph(saved, window, cx);
+            return;
+        }
+        let host = cx.entity().downgrade();
+        // The dialog builder may run again on rebuilds, so the payload and
+        // the dialog id live in shared cells the button handlers take from.
+        let saved = Rc::new(RefCell::new(Some(saved)));
+        let dialog_id = Rc::new(RefCell::new(None));
+        let id = window.open_dialog(cx, {
+            let saved = saved.clone();
+            let dialog_id = dialog_id.clone();
+            move |dialog, _, _| {
+                let host = host.clone();
+                let saved = saved.clone();
+                let dialog_id = dialog_id.clone();
+                dialog
+                    .title("Charger un graphe")
+                    .child(DialogContent::new().child(
+                        div().child("Le graphe à l'écran sera remplacé par celui du fichier, et l'historique Annuler/Rétablir sera perdu. Continuer ?"),
+                    ))
+                    .footer(
+                        DialogFooter::new()
+                            .child(DialogClose::new().trigger(|button: Button| button.label("Annuler")))
+                            .child(
+                                Button::new("confirm-load").label("Charger").on_click(
+                                    move |_, window, cx| {
+                                        if let Some(id) = *dialog_id.borrow() {
+                                            window.close_dialog_by_id(id, cx);
+                                        }
+                                        if let Some(saved) = saved.borrow_mut().take() {
+                                            let _ = host.update(cx, |this, cx| {
+                                                this.replace_with_loaded_graph(saved, window, cx);
+                                            });
+                                        }
+                                    },
+                                ),
+                            ),
+                    )
+            }
+        });
+        *dialog_id.borrow_mut() = Some(id);
+    }
+
+    /// Swap the current graph for the loaded one. `replace_graph` validates
+    /// the snapshot and purges undo/redo; the saved view state is then
+    /// restored (falling back to fit_view when it no longer matches) and the
+    /// search field is cleared so no stale filter hides loaded nodes.
+    pub(crate) fn replace_with_loaded_graph(
+        &mut self,
+        saved: SavedGraph,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = saved.view().cloned();
+        let result = self.entity_graph_store.update(cx, |store, cx| {
+            let result = store.replace_graph(saved.into_graph());
+            cx.notify();
+            cx.refresh_windows();
+            result
+        });
+        if let Err(error) = result {
+            eprintln!("Impossible de charger le graphe: {error}");
+            show_load_error_dialog(window, cx, error.to_string());
+            return;
+        }
+        let restored = view.is_some_and(|view| {
+            self.canvas.update(cx, |canvas, cx| {
+                canvas.try_restore_view_state(&view, window, cx).is_ok()
+            })
+        });
+        if !restored {
+            self.fit_view(window, cx);
+        }
+        self.clear_search(window, cx);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
     fn on_file_dropped(
         &mut self,
         paths: &ExternalPaths,
@@ -1087,6 +1283,8 @@ impl Render for SwFlowEditor {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::delete_selection))
+            .on_action(cx.listener(Self::save_graph))
+            .on_action(cx.listener(Self::load_graph))
             .on_drop(cx.listener(Self::on_file_dropped))
             .child(
                 // The top strip, styled after the study-canvas demo's tool
@@ -1110,6 +1308,20 @@ impl Render for SwFlowEditor {
                                 strip_button("open-document", "Ouvrir un document…").on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.open_document(&OpenDocument, window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                strip_button("load-graph", "Charger graph…").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.load_graph(&LoadGraph, window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                strip_button("save-graph", "Sauvegarder graph…").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_graph(&SaveGraph, window, cx);
                                     }),
                                 ),
                             )
