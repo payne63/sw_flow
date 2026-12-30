@@ -1,0 +1,53 @@
+//! Execution of operation-node actions against SolidWorks through the
+//! `solidworks-automation` COM crate.
+//!
+//! COM objects are bound to the thread that created them, so each operation
+//! runs as one synchronous block on a single worker thread: initialize a
+//! temporary STA apartment, connect to SolidWorks, run the operation, shut
+//! down, and drop everything before the thread returns. No COM object ever
+//! crosses a thread boundary.
+
+use std::path::PathBuf;
+
+/// Outcome of a flat-pattern DXF creation.
+#[derive(Debug)]
+pub(crate) struct DxfCreationOutcome {
+    /// Folder the DXF files were written to (`dxf auto` next to the assembly).
+    pub output_directory: PathBuf,
+    /// Number of successfully exported flat patterns.
+    pub exported: usize,
+    /// Per-file failure messages; empty when everything succeeded.
+    pub failures: Vec<String>,
+}
+
+/// Export the flat-pattern DXFs of an assembly's sheet-metal parts.
+///
+/// Must be called on a dedicated worker thread: the whole COM sequence
+/// (apartment, connection, export, shutdown) happens here, on this thread.
+pub(crate) fn run_dxf_creation(
+    assembly_path: &str,
+    sheet_metal_paths: &[String],
+) -> Result<DxfCreationOutcome, String> {
+    let apartment = solidworks_automation::ComApartment::initialize()
+        .map_err(|error| format!("Initialisation COM impossible : {error:?}"))?;
+    let app = solidworks_automation::SolidWorksApp::connect()
+        .map_err(|error| format!("Connexion à SolidWorks impossible : {error:?}"))?;
+
+    let result = app
+        .export_sheet_metal_dxf(assembly_path, sheet_metal_paths)
+        .map_err(|error| format!("{error:?}"));
+    let shutdown = app
+        .shutdown()
+        .map_err(|error| format!("Fermeture de SolidWorks impossible : {error:?}"));
+
+    drop(app);
+    drop(apartment);
+
+    let (output_directory, exported, failures) = result?;
+    shutdown?;
+    Ok(DxfCreationOutcome {
+        output_directory,
+        exported,
+        failures,
+    })
+}
