@@ -231,8 +231,26 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
         };
 
         let port_size = scale(10.0).max(6.0);
+        // Pastille visible alignée sur le côté : à fleur du bord, dans la zone
+        // de padding (12 px), pour ne chevaucher ni le texte ni déborder du
+        // nœud. Le point d'ancrage du lien (bord des bounds du port) tombe au
+        // centre.
+        let dot = |side: HandlePosition, ratio: f32, fill: Rgba, border: Rgba| {
+            let top = px((ctx.item.screen_size.height - port_size) * ratio);
+            match side {
+                HandlePosition::Left => div().absolute().left(px(0.0)).top(top),
+                HandlePosition::Right => div().absolute().right(px(0.0)).top(top),
+                _ => div().absolute(),
+            }
+            .size(px(port_size))
+            .rounded_full()
+            .bg(fill)
+            .border_1()
+            .border_color(border)
+        };
         // `ratio` positions the dot along the side (0.5 = centered): the
         // orange operations dot sits above the centered hierarchy-side dot.
+        // The recorder canvas makes the port hit-testable at its exact dot.
         let port_handle = |port: PortId,
                            side: HandlePosition,
                            ratio: f32,
@@ -252,31 +270,23 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 _ => handle.absolute(),
             }
             .size(px(port_size));
-            // Pastille visible alignée sur le port : à fleur du bord, dans la zone de
-            // padding (12 px), pour ne chevaucher ni le texte ni déborder du nœud.
-            // Le point d'ancrage du lien (bord des bounds du port) tombe au centre.
-            let dot = match side {
-                HandlePosition::Left => div().absolute().left(px(0.0)).top(top),
-                HandlePosition::Right => div().absolute().right(px(0.0)).top(top),
-                _ => div().absolute(),
-            }
-            .size(px(port_size))
-            .rounded_full()
-            .bg(fill)
-            .border_1()
-            .border_color(border);
-            div().child(handle).child(dot)
+            div().child(handle).child(dot(side, ratio, fill, border))
         };
         let hierarchy_dot = (rgb(0xE8F4EE), rgb(0x57B894));
+        // Hierarchy-side dots on every node: they mark where the derived
+        // branch lines attach (side centers). File nodes carry no in/out
+        // ports, so their dots are pure decoration and dragging them moves
+        // the node instead of starting a wire; operation and group nodes
+        // still own the ports and record their bounds for hit-testing.
+        let hierarchy_handle = |port: Option<PortId>, side: HandlePosition| match port {
+            Some(port) => port_handle(port, side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
+            None => dot(side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
+        };
         let handles = div()
             .absolute()
             .inset_0()
-            .children(input_port.map(|port| {
-                port_handle(port, HandlePosition::Left, 0.5, hierarchy_dot.0, hierarchy_dot.1)
-            }))
-            .children(output_port.map(|port| {
-                port_handle(port, HandlePosition::Right, 0.5, hierarchy_dot.0, hierarchy_dot.1)
-            }))
+            .child(hierarchy_handle(input_port, HandlePosition::Left))
+            .child(hierarchy_handle(output_port, HandlePosition::Right))
             // Orange operations connector, above the hierarchy-side dot.
             .children(operation_port.map(|port| {
                 port_handle(

@@ -18,6 +18,15 @@ pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
     ]
 }
 
+/// Ports of a file node (imported part or assembly, BOM component): only the
+/// orange operations connector. The hierarchy-side dots stay on the card as
+/// pure decoration — the derived branch lines attach at side centers, not at
+/// ports — so dragging them moves the node instead of starting a wire.
+/// Operation and group nodes keep the full [`workflow_ports`] set.
+pub(crate) fn file_node_ports(node: NodeId) -> [Port; 1] {
+    [Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right)]
+}
+
 pub(crate) const SOLIDWORKS_NODE_WIDTH: f32 = 260.0;
 pub(crate) const SOLIDWORKS_NODE_HEIGHT: f32 = 120.0;
 pub(crate) const OPERATION_NODE_WIDTH: f32 = 260.0;

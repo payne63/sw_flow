@@ -2,9 +2,9 @@ use crate::bom::add_bom_nodes;
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
-    branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
-    SOLIDWORKS_NODE_WIDTH,
+    branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore,
+    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY,
+    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -39,6 +39,16 @@ struct OpenDocument;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
 struct Redo;
+
+/// Triggered by the Delete/Backspace keys: routes the current selection
+/// through `delete_nodes`, exactly like the selection bar's "Supprimer"
+/// button, so the keyboard removes whole lineages instead of orphaning
+/// children. The bindings carry a `!Input` context predicate: while the
+/// search field holds focus its own "Input"-context bindings keep editing
+/// text instead of deleting nodes.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = sw_flow, no_json, no_register)]
+struct DeleteSelection;
 
 /// Actions offered by the selection bar, mirroring the study-canvas demo's
 /// `StudyAction` rows.
@@ -166,8 +176,12 @@ impl SwFlowEditor {
         // Undo/redo stay available wherever the focus sits in the window: the
         // keymap dispatches these actions before the canvas sees the raw key,
         // and the editor handler consumes them, so the canvas built-in
-        // shortcut never fires twice. `gpui_kit::KeyBinding` is qualified
-        // because jellyflow exports a KeyBinding of its own.
+        // shortcut never fires twice. Delete/Backspace take the same path so
+        // the keyboard deletes whole lineages like the selection bar's
+        // "Supprimer" button; their `!Input` predicate keeps the search
+        // field's own text-editing bindings winning while it holds focus.
+        // `gpui_kit::KeyBinding` is qualified because jellyflow exports a
+        // KeyBinding of its own.
         cx.bind_keys([
             gpui_kit::KeyBinding::new("ctrl-z", Undo, None),
             gpui_kit::KeyBinding::new("cmd-z", Undo, None),
@@ -175,6 +189,8 @@ impl SwFlowEditor {
             gpui_kit::KeyBinding::new("cmd-shift-z", Redo, None),
             gpui_kit::KeyBinding::new("ctrl-y", Redo, None),
             gpui_kit::KeyBinding::new("cmd-y", Redo, None),
+            gpui_kit::KeyBinding::new("delete", DeleteSelection, Some("!Input")),
+            gpui_kit::KeyBinding::new("backspace", DeleteSelection, Some("!Input")),
         ]);
         let graph: Graph<NodeData, (), ()> = Graph::new();
         let workflowstore = CanvasStore::new(graph);
@@ -311,7 +327,13 @@ impl SwFlowEditor {
         cx.notify();
     }
 
-    fn delete_nodes(&mut self, nodes: &[NodeId], window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_nodes(
+        &mut self,
+        nodes: &[NodeId],
+        edges: &[EdgeId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let result = self.entity_graph_store.update(cx, |store, cx| {
             // The whole branch lineage of every selected node goes in a
             // single change: one undo step restores the entire subtrees,
@@ -337,9 +359,11 @@ impl SwFlowEditor {
                     });
                 }
             }
+            // Explicitly selected edges ride along in the same change; the
+            // store ignores edges already removed with their nodes.
             changes.push(GraphChange::Delete {
                 nodes: lineage,
-                edges: Vec::new(),
+                edges: edges.to_vec(),
             });
             let result = store.apply_changes(&changes);
             cx.notify();
@@ -457,6 +481,29 @@ impl SwFlowEditor {
             canvas.redo(window, cx);
         });
         cx.notify();
+    }
+
+    /// Delete/Backspace on the canvas: same deletion as the selection bar's
+    /// "Supprimer" button — the whole lineage of every selected node goes in
+    /// one undoable step, and selected edges ride along in the same change.
+    fn delete_selection(
+        &mut self,
+        _action: &DeleteSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (nodes, edges) = {
+            let canvas = self.canvas.read(cx);
+            let selection = canvas.selection();
+            (
+                selection.nodes.iter().copied().collect::<Vec<_>>(),
+                selection.edges.iter().copied().collect::<Vec<_>>(),
+            )
+        };
+        if nodes.is_empty() && edges.is_empty() {
+            return;
+        }
+        self.delete_nodes(&nodes, &edges, window, cx);
     }
 
     fn on_wire_dropped(&mut self, drop: &WireDrop, window: &mut Window, cx: &mut Context<Self>) {
@@ -706,7 +753,7 @@ impl SwFlowEditor {
                         SOLIDWORKS_NODE_WIDTH,
                         SOLIDWORKS_NODE_HEIGHT,
                     )),
-                workflow_ports(NodeId::new()),
+                file_node_ports(NodeId::new()),
             ) {
                 Ok(node_id) => node_id,
                 Err(error) => {
@@ -927,7 +974,7 @@ fn selection_bar(
                             this.group_nodes(&nodes, window, cx);
                         }
                         SelectionBarAction::Delete => {
-                            this.delete_nodes(&nodes, window, cx);
+                            this.delete_nodes(&nodes, &[], window, cx);
                         }
                     });
                 })
@@ -1039,6 +1086,7 @@ impl Render for SwFlowEditor {
             .on_action(cx.listener(Self::create_operation_node))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::delete_selection))
             .on_drop(cx.listener(Self::on_file_dropped))
             .child(
                 // The top strip, styled after the study-canvas demo's tool

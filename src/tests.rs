@@ -3,7 +3,7 @@ use crate::editor::{SwFlowEditor, format_measure, search_nodes};
 use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
-    branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore,
+    branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore,
     INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
@@ -1347,4 +1347,302 @@ fn search_nodes_matches_tole_label_with_and_without_accent() {
     assert_eq!(search_nodes(graph, "tole"), vec![support]);
     // A sheet-metal part is no longer labeled "Pièce".
     assert!(search_nodes(graph, "pièce").is_empty());
+}
+
+#[test]
+fn file_nodes_carry_only_the_operations_port() {
+    let mut store = CanvasStore::new(Graph::new());
+    let input = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from("piece.SLDPRT")),
+            ),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let input_ports: Vec<_> = store.graph().node_ports(input).collect();
+    assert_eq!(input_ports.len(), 1);
+    assert!(input_ports.iter().any(|port| {
+        port.key == OPERATION_PORT_KEY
+            && port.direction == PortDirection::Out
+            && port.side == Some(HandlePosition::Right)
+    }));
+
+    // BOM components created from an assembly walk get the same single port.
+    let assembly_node = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from("root.SLDASM")),
+            ),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let assembly = sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![component("Bolt", "bolt@Root", false, vec![])],
+    };
+    add_bom_nodes(&mut store, assembly_node, assembly, CanvasPoint::new(300.0, 0.0)).unwrap();
+    let bom_ports: Vec<_> = store
+        .graph()
+        .nodes
+        .values()
+        .filter(|node| matches!(node.data, NodeData::BomComponent { .. }))
+        .flat_map(|node| store.graph().node_ports(node.id))
+        .collect();
+    assert_eq!(bom_ports.len(), 1);
+    assert_eq!(bom_ports[0].key, OPERATION_PORT_KEY);
+}
+
+#[gpui_kit::test]
+fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    store
+        .add_node_with_ports(
+            Node::new(
+                "bom",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::BomComponent {
+                    name: "Débit1".to_owned(),
+                    path: "débit1@Root".to_owned(),
+                    file_path: Some(r"G:\SW\Débit1.SLDPRT".to_owned()),
+                    is_assembly: false,
+                    suppressed: false,
+                    hidden: false,
+                    quantity: 1,
+                    properties: CustomProperties::new(),
+                    sheet_metal: Default::default(),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new(
+                "file-node-dots",
+                store.clone(),
+                create_node_renderer(),
+                cx,
+            )
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let dot_centers = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .filter_map(|quad| {
+                let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                // Port dots are ~10px; the card background and text are not quads.
+                (bounds.size.width > 6.0
+                    && bounds.size.width < 16.0
+                    && bounds.size.height > 6.0
+                    && bounds.size.height < 16.0)
+                    .then(|| {
+                        (
+                            bounds.origin.x + bounds.size.width / 2.0,
+                            bounds.origin.y + bounds.size.height / 2.0,
+                        )
+                    })
+            })
+            .collect::<Vec<_>>()
+    });
+    let has_dot_near = |x: f32, y: f32| {
+        dot_centers
+            .iter()
+            .any(|&(center_x, center_y)| (center_x - x).abs() < 3.0 && (center_y - y).abs() < 3.0)
+    };
+    // Node spans x 100..320, y 100..212 at zoom 1. The hierarchy dots sit at
+    // the vertical center of each side (y = 156), the orange operations dot
+    // above the right one (y ≈ 127).
+    assert!(has_dot_near(105.0, 156.0), "left hierarchy dot painted");
+    assert!(has_dot_near(315.0, 156.0), "right hierarchy dot painted");
+    assert!(has_dot_near(315.0, 127.0), "orange operations dot painted");
+}
+
+#[gpui_kit::test]
+fn delete_key_removes_whole_lineage_like_the_selection_bar_button(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let (assembly_node, parent, bolt) = ui.update(|_window, cx| {
+        let editor = editor.read(cx);
+        let store = editor.entity_graph_store.clone();
+        let assembly_node = store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("assembly.sldasm")),
+                ))
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                assembly_node,
+                sw_file_direct_acces::Assembly {
+                    name: "Root".to_owned(),
+                    configuration: "Default".to_owned(),
+                    configurations: vec!["Default".to_owned()],
+                    properties: CustomProperties::new(),
+                    components: vec![component(
+                        "Subassembly",
+                        "sub@Root",
+                        true,
+                        vec![component("Bolt", "bolt@Sub/sub@Root", false, vec![])],
+                    )],
+                },
+                CanvasPoint::new(500.0, 100.0),
+            )
+            .unwrap();
+        });
+        let (parent, bolt) = {
+            let store = store.read(cx);
+            let find = |name: &str| {
+                store
+                    .graph()
+                    .nodes
+                    .values()
+                    .find(|node| node.data.display_name() == name)
+                    .unwrap()
+                    .id
+            };
+            (find("Subassembly"), find("Bolt"))
+        };
+        (assembly_node, parent, bolt)
+    });
+    ui.refresh().unwrap();
+
+    let click_node = |ui: &mut gpui_kit::VisualTestContext, node: NodeId| {
+        let position = ui.read(|cx| {
+            editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .node_screen_bounds(node, cx)
+                .unwrap()
+                .center()
+        });
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+    };
+    let nodes_present = |ui: &gpui_kit::VisualTestContext, expected: bool| {
+        ui.read(|cx| {
+            let store = editor.read(cx).entity_graph_store.read(cx);
+            assert_eq!(store.graph().nodes.contains_key(&parent), expected);
+            assert_eq!(store.graph().nodes.contains_key(&bolt), expected);
+            assert!(store.graph().nodes.contains_key(&assembly_node));
+        });
+    };
+
+    // Select the subassembly, then press Delete: the whole lineage goes,
+    // exactly like the selection bar's "Supprimer" button.
+    click_node(&mut ui, parent);
+    ui.read(|cx| {
+        let canvas = editor.read(cx).canvas.read(cx);
+        assert!(canvas.selection().nodes.contains(&parent));
+    });
+    ui.update(|window, cx| {
+        let canvas = editor.read(cx).canvas.read(cx);
+        let focus = canvas.focus_handle(cx);
+        assert!(
+            focus.contains_focused(window, cx),
+            "clicking a node must give the canvas keyboard focus"
+        );
+    });
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("delete").unwrap(),
+    );
+    ui.refresh().unwrap();
+    nodes_present(&ui, false);
+
+    // One undo step restores the whole lineage.
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    nodes_present(&ui, true);
+
+    // Backspace deletes the lineage too.
+    click_node(&mut ui, parent);
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("backspace").unwrap(),
+    );
+    ui.refresh().unwrap();
+    nodes_present(&ui, false);
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    nodes_present(&ui, true);
+
+    // While the search field holds focus, Backspace edits its text instead
+    // of deleting the selected nodes: the "!Input" context predicate keeps
+    // the field's own bindings winning.
+    click_node(&mut ui, parent);
+    ui.update(|window, cx| {
+        let (focus, search_input) = {
+            let editor = editor.read(cx);
+            (
+                editor.search_input.read(cx).focus_handle(cx),
+                editor.search_input.clone(),
+            )
+        };
+        window.focus(&focus, cx);
+        search_input.update(cx, |input, cx| {
+            input.set_value("abc", window, cx);
+        });
+    });
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("backspace").unwrap(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let editor = editor.read(cx);
+        assert_eq!(editor.search_input.read(cx).value().as_str(), "ab");
+    });
+    nodes_present(&ui, true);
 }
