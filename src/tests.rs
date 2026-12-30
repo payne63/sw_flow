@@ -341,6 +341,80 @@ fn dotted_wire_style_targets_operation_nodes_only() {
 }
 
 #[gpui_kit::test]
+fn running_operation_shows_its_stage_on_the_node_card(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let (canvas, node) = ui.update(|_, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let canvas = editor.read(cx).canvas.clone();
+        let node = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            label: "Creation Dxf".to_owned(),
+                            source_paths: vec![PathBuf::from("root.SLDASM")],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        editor.update(cx, |this, cx| {
+            this.set_operation_stage(node, "Export de 2 fichier(s)…".to_owned(), cx);
+        });
+        (canvas, node)
+    });
+    ui.refresh().unwrap();
+    // While the stage is published, the card exposes it (and hides the
+    // Process button): the accessible label carries the stage message.
+    ui.read(|cx| {
+        let label = canvas
+            .read(cx)
+            .accessible_node_label(node)
+            .expect("operation node label");
+        assert!(
+            label.contains("Export de 2 fichier(s)…"),
+            "stage missing from the card label: {label}"
+        );
+    });
+    // Clearing the stage restores the plain card.
+    ui.update(|_, cx| {
+        editor.update(cx, |this, cx| this.clear_operation_stage(node, cx));
+    });
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let label = canvas
+            .read(cx)
+            .accessible_node_label(node)
+            .expect("operation node label");
+        assert!(
+            !label.contains("Export de 2 fichier(s)…"),
+            "stage still shown after clear: {label}"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestAppContext) {
     cx.update(gpui_kit::init);
     let mut store = CanvasStore::new(Graph::new());

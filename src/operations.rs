@@ -24,18 +24,25 @@ pub(crate) struct DxfCreationOutcome {
 ///
 /// Must be called on a dedicated worker thread: the whole COM sequence
 /// (apartment, connection, export, shutdown) happens here, on this thread.
+/// `progress` is called on this same thread at each stage boundary so the
+/// caller can surface the operation's state while it runs.
 pub(crate) fn run_dxf_creation(
     assembly_path: &str,
     sheet_metal_paths: &[String],
+    progress: impl Fn(&str),
 ) -> Result<DxfCreationOutcome, String> {
+    progress("Initialisation de SolidWorks…");
     let apartment = solidworks_automation::ComApartment::initialize()
         .map_err(|error| format!("Initialisation COM impossible : {error:?}"))?;
+    progress("Connexion à SolidWorks…");
     let app = solidworks_automation::SolidWorksApp::connect()
         .map_err(|error| format!("Connexion à SolidWorks impossible : {error:?}"))?;
 
+    progress(&format!("Export de {} fichier(s)…", sheet_metal_paths.len()));
     let result = app
         .export_sheet_metal_dxf(assembly_path, sheet_metal_paths)
         .map_err(|error| format!("{error:?}"));
+    progress("Fermeture de SolidWorks…");
     let shutdown = app
         .shutdown()
         .map_err(|error| format!("Fermeture de SolidWorks impossible : {error:?}"));

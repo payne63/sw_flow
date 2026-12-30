@@ -21,8 +21,11 @@ use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
@@ -75,11 +78,21 @@ enum SelectionBarAction {
     Delete,
 }
 
+/// Stage message shared between the COM worker thread of a running operation
+/// and the UI task that forwards it to the operation node's card.
+struct OperationRunProgress {
+    stage: String,
+    finished: bool,
+}
+
 pub(crate) struct SwFlowEditor {
     pub(crate) entity_graph_store: Entity<CanvasStore>,
     pub(crate) canvas: Entity<FlowCanvas<CanvasStore>>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_hits: usize,
+    /// Current stage message of each running operation node, shown on the
+    /// node's card while its Process action runs on a worker thread.
+    operation_stages: HashMap<NodeId, String>,
     focus_handle: FocusHandle,
 }
 
@@ -334,6 +347,7 @@ impl SwFlowEditor {
             canvas,
             search_input,
             search_hits: 0,
+            operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
     }
@@ -971,9 +985,35 @@ impl SwFlowEditor {
         }
     }
 
+    /// Stage message of a running operation node, if any. Read by the node
+    /// renderer to show the operation's progress on its card.
+    pub(crate) fn operation_stage(&self, node: NodeId) -> Option<&str> {
+        self.operation_stages.get(&node).map(String::as_str)
+    }
+
+    /// Publish a new stage message for a running operation node and repaint.
+    pub(crate) fn set_operation_stage(
+        &mut self,
+        node: NodeId,
+        stage: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation_stages.insert(node, stage);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    /// Clear a finished operation node's stage message and repaint.
+    pub(crate) fn clear_operation_stage(&mut self, node: NodeId, cx: &mut Context<Self>) {
+        self.operation_stages.remove(&node);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
     /// Launch the flat-pattern DXF creation of an assembly operation: collect
     /// the sheet-metal component paths under the operation's source node,
-    /// then run the COM export on a worker thread and report the outcome.
+    /// then run the COM export on a worker thread while the node's card
+    /// shows the current stage, and report the outcome.
     fn process_dxf_creation(
         &mut self,
         node: NodeId,
@@ -981,6 +1021,11 @@ impl SwFlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One run at a time per operation node: while a run is in flight the
+        // card shows its stage instead of the Process button.
+        if self.operation_stage(node).is_some() {
+            return;
+        }
         let Some(assembly_path) = source_paths.first() else {
             return;
         };
@@ -999,18 +1044,54 @@ impl SwFlowEditor {
             );
             return;
         }
+        // Immediate feedback on click, before the worker even starts.
+        self.set_operation_stage(node, "Démarrage…".to_owned(), cx);
         let host = cx.entity().downgrade();
+        let progress = Arc::new(Mutex::new(OperationRunProgress {
+            stage: String::new(),
+            finished: false,
+        }));
+        let worker_progress = progress.clone();
         window
             .spawn(cx, async move |cx| {
                 // One synchronous block on one worker thread: the COM
                 // apartment, connection, export and shutdown all happen
                 // there, so no COM object ever crosses a thread boundary.
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { run_dxf_creation(&assembly_path, &sheet_metal_paths) })
-                    .await;
+                // Stage messages cross to the UI through the shared progress.
+                let worker = cx.background_executor().spawn(async move {
+                    let result = run_dxf_creation(&assembly_path, &sheet_metal_paths, |stage| {
+                        worker_progress.lock().unwrap().stage = stage.to_owned();
+                    });
+                    worker_progress.lock().unwrap().finished = true;
+                    result
+                });
+                // Forward the worker's stage messages to the node's card
+                // while the export runs.
+                let mut last_stage = String::new();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let (stage, finished) = {
+                        let state = progress.lock().unwrap();
+                        (state.stage.clone(), state.finished)
+                    };
+                    if finished {
+                        break;
+                    }
+                    if !stage.is_empty() && stage != last_stage {
+                        last_stage = stage.clone();
+                        let _ = cx.update(|_, cx| {
+                            let _ = host.update(cx, |this, cx| {
+                                this.set_operation_stage(node, stage, cx);
+                            });
+                        });
+                    }
+                }
+                let result = worker.await;
                 let _ = cx.update(|window, cx| {
                     let _ = host.update(cx, |this, cx| {
+                        this.clear_operation_stage(node, cx);
                         this.on_dxf_creation_finished(result, window, cx);
                     });
                 });

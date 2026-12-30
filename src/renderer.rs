@@ -59,6 +59,24 @@ pub(crate) fn create_node_renderer(
         let node = graph.graph().nodes.get(&ctx.item.id).unwrap();
         let kind = node.kind.clone();
         ctx.set_accessible_label(node.data.display_name());
+        // While an operation runs on a worker thread, its card shows the
+        // current stage message instead of the Process button. Computed
+        // here, before the scale/font closures borrow the context.
+        let running_stage = if matches!(&node.data, NodeData::Operation { .. }) {
+            host.as_ref()
+                .and_then(|weak| weak.upgrade())
+                .and_then(|editor| {
+                    editor
+                        .read(cx)
+                        .operation_stage(ctx.item.id)
+                        .map(str::to_owned)
+                })
+        } else {
+            None
+        };
+        if let Some(stage) = &running_stage {
+            ctx.set_accessible_label(format!("{} — {}", node.data.display_name(), stage));
+        }
         let scale = |value: f32| ctx.scale_px(value);
         let font = |value: f32| ctx.font_px(value, 6.0, 64.0);
         let input_port = graph
@@ -234,6 +252,7 @@ pub(crate) fn create_node_renderer(
                 // dragging the parent card.
                 let host = host.clone();
                 let node_id = ctx.item.id;
+                let show_button = running_stage.is_none();
                 let process_button = div()
                     .id(format!("process-{node_id:?}"))
                     .test_support()
@@ -292,7 +311,16 @@ pub(crate) fn create_node_renderer(
                             .justify_between()
                             .gap(px(scale(6.0)))
                             .child(div().text_size(px(font(11.0))).child(kind))
-                            .child(ctx.nodrag(process_button)),
+                            .children(running_stage.map(|stage| {
+                                div()
+                                    .overflow_hidden()
+                                    .text_size(px(font(10.0)))
+                                    .font_bold()
+                                    .text_color(rgb(0x5F3500))
+                                    .truncate()
+                                    .child(stage)
+                            }))
+                            .children(show_button.then(|| ctx.nodrag(process_button))),
                     )
             }
             // Encompassing frame: a quiet backdrop behind its members (the
