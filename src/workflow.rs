@@ -34,14 +34,19 @@ pub(crate) fn operation_node_ports(node: NodeId) -> [Port; 1] {
     [Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left)]
 }
 
-pub(crate) const SOLIDWORKS_NODE_WIDTH: f32 = 260.0;
-pub(crate) const SOLIDWORKS_NODE_HEIGHT: f32 = 120.0;
+/// The imported document node shares the part (BOM) nodes' size, so every
+/// node of the graph has the same width and height.
+pub(crate) const SOLIDWORKS_NODE_WIDTH: f32 = BOM_NODE_WIDTH;
+pub(crate) const SOLIDWORKS_NODE_HEIGHT: f32 = BOM_NODE_HEIGHT;
 /// Operation nodes share the part (BOM) nodes' width.
 pub(crate) const OPERATION_NODE_WIDTH: f32 = BOM_NODE_WIDTH;
-pub(crate) const OPERATION_NODE_HEIGHT: f32 = 84.0;
+pub(crate) const OPERATION_NODE_HEIGHT: f32 = 67.0;
 pub(crate) const BOM_NODE_WIDTH: f32 = 220.0;
-pub(crate) const BOM_NODE_HEIGHT: f32 = 112.0;
-pub(crate) const BOM_HORIZONTAL_GAP: f32 = 140.0;
+/// Node heights were reduced by ~20% (112 -> 90, 84 -> 67); the cards'
+/// vertical padding absorbs the difference so text sizes and text gaps
+/// stay untouched.
+pub(crate) const BOM_NODE_HEIGHT: f32 = 90.0;
+pub(crate) const BOM_HORIZONTAL_GAP: f32 = 70.0;
 pub(crate) const BOM_VERTICAL_GAP: f32 = 40.0;
 
 /// The node and its whole branch lineage, breadth-first: the node itself,

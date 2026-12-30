@@ -19,9 +19,9 @@ pub(crate) fn canvas_appearance() -> CanvasAppearance {
 }
 
 /// Style resolver for the canvas wires: the links that arrive at an operation
-/// node are drawn as a dotted line, so operation wires stay visually distinct
-/// from the solid hierarchy branch lines. Every other wire keeps the default
-/// solid stroke.
+/// node are drawn as an orange dashed line, so operation wires stay visually
+/// distinct from the solid hierarchy branch lines. Every other wire keeps the
+/// default solid stroke.
 pub(crate) fn edge_style(
     store: &Entity<CanvasStore>,
     target: &EdgeStyleTarget,
@@ -29,9 +29,12 @@ pub(crate) fn edge_style(
 ) -> jellyflow_gpui_kit::EdgeStyle {
     if let EdgeStyleTarget::Edge { target: node, .. } = target {
         if node_is_operation(store.read(cx), *node) {
-            // Round cap + near-zero dash: the wire reads as a row of dots.
+            // Dashed wire in the same orange as the operation connectors,
+            // so operation links stay visually distinct from the solid
+            // hierarchy branch lines.
             return jellyflow_gpui_kit::EdgeStyle::new()
-                .with_dash(0.5, 5.0)
+                .with_color(rgb(0xE67E22).into())
+                .with_dash(10., 5.0)
                 .with_cap(StrokeCap::Round);
         }
     }
@@ -92,8 +95,14 @@ pub(crate) fn create_node_renderer(
                     .flex()
                     .flex_col()
                     .size_full()
-                    .p(px(scale(12.0)))
-                    .gap(px(scale(8.0)))
+                    .px(px(scale(12.0)))
+                    // Vertical padding absorbs the reduced node height: text
+                    // sizes and text gaps stay identical to the BOM nodes.
+                    .py(px(scale(7.0)))
+                    // Same vertical rhythm as the BOM nodes: gap 4 and the
+                    // same font sizes, so the first node's texts are spaced
+                    // like every other node's.
+                    .gap(px(scale(4.0)))
                     .rounded(px(scale(8.0)))
                     .bg(background)
                     .border_1()
@@ -104,7 +113,7 @@ pub(crate) fn create_node_renderer(
                             .w_full()
                             .overflow_hidden()
                             .font_bold()
-                            .text_size(px(font(15.0)))
+                            .text_size(px(font(14.0)))
                             .truncate()
                             .child(title),
                     )
@@ -112,12 +121,12 @@ pub(crate) fn create_node_renderer(
                         div()
                             .w_full()
                             .overflow_hidden()
-                            .text_size(px(font(13.0)))
+                            .text_size(px(font(11.0)))
                             .text_color(rgb(0xE5EDF5))
                             .truncate()
                             .child(description),
                     )
-                    .child(div().text_size(px(font(11.0))).child(kind))
+                    .child(div().text_size(px(font(10.0))).child(kind))
             }
             NodeData::BomComponent {
                 name,
@@ -148,7 +157,10 @@ pub(crate) fn create_node_renderer(
                     .flex()
                     .flex_col()
                     .size_full()
-                    .p(px(scale(12.0)))
+                    .px(px(scale(12.0)))
+                    // Vertical padding absorbs the reduced node height: text
+                    // sizes and text gaps are unchanged.
+                    .py(px(scale(7.0)))
                     .gap(px(scale(4.0)))
                     .rounded(px(scale(8.0)))
                     .bg(background)
@@ -250,7 +262,10 @@ pub(crate) fn create_node_renderer(
                     .flex()
                     .flex_col()
                     .size_full()
-                    .p(px(scale(12.0)))
+                    .px(px(scale(12.0)))
+                    // Vertical padding absorbs the reduced node height: text
+                    // sizes and text gaps are unchanged.
+                    .py(px(scale(6.0)))
                     .gap(px(scale(8.0)))
                     .rounded(px(scale(8.0)))
                     // Orange identity for operation nodes: soft orange fill with

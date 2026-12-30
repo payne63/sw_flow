@@ -1244,6 +1244,148 @@ fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext
     );
 }
 
+#[gpui_kit::test]
+fn reduced_node_heights_keep_content_inside_the_cards(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let input = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from(r"G:\SW\Pièce2.SLDPRT")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let bom = store
+        .add_node_with_ports(
+            Node::new(
+                "bom",
+                CanvasPoint::new(100.0, 300.0),
+                NodeData::BomComponent {
+                    name: "Débit1".to_owned(),
+                    path: "débit1@Root".to_owned(),
+                    file_path: Some(r"G:\SW\Débit1.SLDPRT".to_owned()),
+                    is_assembly: false,
+                    suppressed: false,
+                    hidden: false,
+                    quantity: 2,
+                    properties: CustomProperties::new(),
+                    sheet_metal: Default::default(),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(100.0, 500.0),
+                NodeData::Operation {
+                    label: "Creation Dxf".to_owned(),
+                    source_paths: vec![PathBuf::from("root.SLDASM")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(Vec::new()));
+    let captured = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        if [input, bom, operation].contains(&ctx.item.id) {
+            captured.borrow_mut().push((ctx.item.id, ctx.item.screen_rect()));
+        }
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("measure-test", store.clone(), renderer, cx)
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let quads = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .map(|quad| quad.bounds.map(|value| value.as_f32() / scale))
+            .collect::<Vec<_>>()
+    });
+    let rect_of = |id: NodeId| {
+        rects
+            .borrow()
+            .iter()
+            .find(|(node, _)| *node == id)
+            .map(|(_, rect)| *rect)
+            .expect("node rect captured")
+    };
+    let inside = |rect: ViewRect, quad: &gpui::Bounds<f32>| {
+        let center_x = quad.origin.x + quad.size.width / 2.0;
+        center_x > rect.origin.x
+            && center_x < rect.origin.x + rect.size.width
+            && quad.origin.y >= rect.origin.y - 1.0
+    };
+    // The cards now use the reduced heights.
+    let bom_rect = rect_of(bom);
+    let operation_rect = rect_of(operation);
+    assert!((bom_rect.size.height - BOM_NODE_HEIGHT).abs() < 0.01);
+    assert!((operation_rect.size.height - OPERATION_NODE_HEIGHT).abs() < 0.01);
+    assert!((rect_of(input).size.height - SOLIDWORKS_NODE_HEIGHT).abs() < 0.01);
+    // The quantity badge (the lowest element of a BOM card) still sits inside
+    // the card and high enough that the text above it is not compressed.
+    let badge = quads
+        .iter()
+        .find(|quad| {
+            inside(bom_rect, quad)
+                && quad.size.width > 15.0
+                && quad.size.width < 40.0
+                && quad.size.height > 15.0
+                && quad.size.height < 40.0
+        })
+        .expect("badge quad painted");
+    let badge_bottom = badge.origin.y + badge.size.height;
+    assert!(
+        badge_bottom <= bom_rect.origin.y + bom_rect.size.height,
+        "badge bottom {badge_bottom:.1} overflows the card bottom {:.1}",
+        bom_rect.origin.y + bom_rect.size.height
+    );
+    assert!(
+        badge.origin.y - bom_rect.origin.y > 50.0,
+        "badge row sits only {:.1}px below the card top: the text is compressed",
+        badge.origin.y - bom_rect.origin.y
+    );
+    // The Process button (the lowest element of an operation card) still sits
+    // inside the card.
+    let button = quads
+        .iter()
+        .find(|quad| {
+            inside(operation_rect, quad)
+                && quad.size.width > 40.0
+                && quad.size.width < 80.0
+                && quad.size.height > 15.0
+                && quad.size.height < 25.0
+        })
+        .expect("process button quad painted");
+    let button_bottom = button.origin.y + button.size.height;
+    assert!(
+        button_bottom <= operation_rect.origin.y + operation_rect.size.height,
+        "process button bottom {button_bottom:.1} overflows the card bottom {:.1}",
+        operation_rect.origin.y + operation_rect.size.height
+    );
+}
+
 #[test]
 fn search_nodes_matches_names_paths_and_kind_labels() {
     let mut store = CanvasStore::new(Graph::new());
@@ -1591,12 +1733,15 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
             .iter()
             .any(|&(center_x, center_y)| (center_x - x).abs() < 3.0 && (center_y - y).abs() < 3.0)
     };
-    // Node spans x 100..320, y 100..212 at zoom 1. The hierarchy dots sit at
-    // the vertical center of each side (y = 156), the orange operations dot
-    // above the right one (y ≈ 127).
-    assert!(has_dot_near(105.0, 156.0), "left hierarchy dot painted");
-    assert!(has_dot_near(315.0, 156.0), "right hierarchy dot painted");
-    assert!(has_dot_near(315.0, 127.0), "orange operations dot painted");
+    // Node spans x 100..320, y 100..(100 + BOM_NODE_HEIGHT) at zoom 1. The
+    // hierarchy dots sit at the vertical center of each side, the orange
+    // operations dot above the right one (ratio 0.22 of the side height).
+    let node_top = 100.0;
+    let middle_y = node_top + BOM_NODE_HEIGHT / 2.0;
+    let orange_y = node_top + (BOM_NODE_HEIGHT - 10.0) * 0.22 + 5.0;
+    assert!(has_dot_near(105.0, middle_y), "left hierarchy dot painted");
+    assert!(has_dot_near(315.0, middle_y), "right hierarchy dot painted");
+    assert!(has_dot_near(315.0, orange_y), "orange operations dot painted");
 }
 
 #[gpui_kit::test]
