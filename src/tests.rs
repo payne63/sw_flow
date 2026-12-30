@@ -714,7 +714,7 @@ fn selection_bar_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppCo
         .unwrap()
     }
 
-    let fold_position = item_position(&mut ui, window_handle, "Plier / Déplier");
+    let fold_position = item_position(&mut ui, window_handle, "Pliage");
     click(&mut ui, fold_position);
     ui.update(|window, cx| {
         let editor = editor.read(cx);
@@ -725,6 +725,20 @@ fn selection_bar_handles_fold_properties_and_delete(cx: &mut gpui_kit::TestAppCo
         // shortcuts keep a dispatch target.
         let focus = canvas.focus_handle(cx);
         assert!(focus.contains_focused(window, cx));
+    });
+
+    // The label follows the state: once folded, the bar offers "Dépliage",
+    // and clicking it unfolds the branch again.
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let unfold_position = item_position(&mut ui, window_handle, "Dépliage");
+    click(&mut ui, unfold_position);
+    ui.update(|_, cx| {
+        let editor = editor.read(cx);
+        let canvas = editor.canvas.read(cx);
+        assert!(!canvas.engine().view().is_collapsed(parent));
+        assert!(canvas.engine().view().is_node_effectively_visible(bolt));
     });
 
     // The selection persists, so the bar is still there: properties next.

@@ -1391,6 +1391,13 @@ fn selection_bar(
             .nodes
             .values()
             .any(|node| node.branch_parent == Some(nodes[0]));
+    // The fold item names the action it performs: "Pliage" while the branch
+    // is open, "Dépliage" once it is folded.
+    let folded = single && host.upgrade().is_some_and(|editor| {
+        let canvas = editor.read(cx).canvas.clone();
+        let canvas = canvas.read(cx);
+        canvas.engine().view().is_collapsed(nodes[0])
+    });
     let items: [(&str, &str, bool, SelectionBarAction); 4] = [
         (
             "properties",
@@ -1400,7 +1407,7 @@ fn selection_bar(
         ),
         (
             "fold",
-            "Plier / Déplier",
+            if folded { "Dépliage" } else { "Pliage" },
             has_children,
             SelectionBarAction::ToggleFold,
         ),
