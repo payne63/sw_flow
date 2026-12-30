@@ -2404,6 +2404,40 @@ fn sheet_metal_paths_under_finds_tole_components() {
         vec![r"G:\SW\tole.SLDPRT".to_owned()]
     );
 
+    // The same tôle referenced by a second node still yields a single path:
+    // one DXF per unique part file, not one per occurrence.
+    store
+        .add_node_with_ports(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(500.0, 300.0),
+                NodeData::BomComponent {
+                    name: "tole copie".to_owned(),
+                    path: "tole-copie@Root".to_owned(),
+                    file_path: Some(r"G:\SW\tole.SLDPRT".to_owned()),
+                    is_assembly: false,
+                    suppressed: false,
+                    hidden: false,
+                    quantity: 1,
+                    properties: CustomProperties::new(),
+                    sheet_metal: sw_file_direct_acces::SheetMetalInfo {
+                        is_sheet_metal: true,
+                        thickness: Some(2.0),
+                        bends: Some(1),
+                        flat_bounds: None,
+                    },
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
+            .with_branch_parent(assembly_node, 99),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    assert_eq!(
+        sheet_metal_paths_under(store.graph(), operation),
+        vec![r"G:\SW\tole.SLDPRT".to_owned()]
+    );
+
     // An operation node with no incoming wire has no source to scan.
     let lonely = store
         .add_node_with_ports(

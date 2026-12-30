@@ -1,5 +1,6 @@
 use crate::node_data::NodeData;
 use jellyflow::*;
+use std::collections::HashSet;
 
 pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
@@ -86,6 +87,9 @@ pub(crate) fn sheet_metal_paths_under(
     else {
         return Vec::new();
     };
+    // One DXF per unique part file: the same tôle referenced by several
+    // nodes must not produce several exports (case-insensitive comparison).
+    let mut seen = HashSet::new();
     branch_lineage(graph, source)
         .into_iter()
         .filter_map(|id| {
@@ -100,5 +104,6 @@ pub(crate) fn sheet_metal_paths_under(
                 _ => None,
             }
         })
+        .filter(|path| seen.insert(path.to_lowercase()))
         .collect()
 }
