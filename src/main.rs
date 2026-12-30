@@ -19,7 +19,16 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            // Wide enough for the top strip at its 16px font: the OS default
+            // width would clip the search field off the right edge.
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(60.0), px(60.0)),
+                    size(px(1440.0), px(900.0)),
+                ))),
+                ..WindowOptions::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SolidWorks Flow");
                 cx.new(|cx| SwFlowEditor::new(window, cx))
             })

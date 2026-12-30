@@ -2302,9 +2302,9 @@ fn loading_a_saved_graph_replaces_the_canvas_content(cx: &mut gpui_kit::TestAppC
 fn assembly_operations_include_flat_extraction() {
     let operations = SolidWorksFileKind::Assembly.operations();
     assert!(operations.contains(&OperationKind::DxfCreation));
-    assert!(operations.contains(&OperationKind::FlatPartsList));
+    assert!(operations.contains(&OperationKind::FlatListCreation));
     assert_eq!(OperationKind::DxfCreation.label(), "Creation Dxf");
-    assert_eq!(OperationKind::FlatPartsList.label(), "Extraction à plat");
+    assert_eq!(OperationKind::FlatListCreation.label(), "Creation Liste à plat");
     // Every kind round-trips through its label, which is how operation
     // nodes recover their kind when Process is clicked.
     for kind in [
@@ -2313,9 +2313,8 @@ fn assembly_operations_include_flat_extraction() {
         OperationKind::Plans,
         OperationKind::Pdf,
         OperationKind::Print,
-        OperationKind::Bom,
         OperationKind::DxfCreation,
-        OperationKind::FlatPartsList,
+        OperationKind::FlatListCreation,
     ] {
         assert_eq!(OperationKind::from_label(kind.label()), Some(kind));
     }
@@ -2672,4 +2671,63 @@ fn flat_parts_excel_file_is_written() {
     // A real xlsx is a zip archive with substantial content.
     assert_eq!(&bytes[0..2], b"PK", "xlsx is a zip archive");
     assert!(bytes.len() > 500, "workbook has content ({} bytes)", bytes.len());
+}
+
+#[gpui_kit::test]
+fn clicking_the_search_field_focuses_it(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(1440.0), gpui_kit::px(900.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let field = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .map(|quad| quad.bounds.map(|value| value.as_f32() / scale))
+            .find(|bounds| {
+                // The search field wrapper: 200x26 at the right end of the
+                // 40px top strip.
+                (bounds.size.width - 200.0).abs() < 2.0
+                    && (bounds.size.height - 26.0).abs() < 2.0
+                    && bounds.origin.y < 40.0
+            })
+            .expect("search field quad painted")
+    });
+    let position = gpui_kit::Point::new(
+        gpui_kit::px(field.origin.x + field.size.width / 2.0),
+        gpui_kit::px(field.origin.y + field.size.height / 2.0),
+    );
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+
+    let focused = ui.update(|window, cx| {
+        let input = editor.read(cx).search_input.clone();
+        input.read(cx).focus_handle(cx).is_focused(window)
+    });
+    assert!(focused, "clicking the search field did not focus it");
+    // Note: the caret itself only paints when the window is active at the OS
+    // level, which headless test windows never are — its visibility comes
+    // from the light field background against the light theme's dark caret.
 }

@@ -11,7 +11,7 @@ use crate::workflow::{
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::base::input::{Input, InputEvent, InputState};
+use gpui_kit::base::input::{Input, InputEditorStyle, InputEvent, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
@@ -331,6 +331,17 @@ impl SwFlowEditor {
                 .placeholder("Rechercher un nœud…")
                 .context_menu(false)
         });
+        // The strip is dark but the palette is light. The placeholder and the
+        // blinking caret come from this projected editor style; the typed text
+        // inherits the wrapper's text color above. Unset fields keep resolving
+        // from the palette, as before.
+        search_input.update(cx, |state, _| {
+            state.set_editor_style(InputEditorStyle {
+                muted_foreground: rgb(0x9FB3C8).into(),
+                caret: rgb(0xFAFAFA).into(),
+                ..InputEditorStyle::default()
+            });
+        });
         cx.subscribe_in(
             &search_input,
             window,
@@ -626,7 +637,7 @@ impl SwFlowEditor {
         let mut menu = NativeMenu::new();
         for operation in operations {
             menu = menu.menu(
-                format!("Vers {}", operation.label()),
+                format!("{}", operation.label()),
                 Box::new(CreateOperationNode {
                     source: drop.from.node,
                     position: drop.canvas_pos,
@@ -973,7 +984,7 @@ impl SwFlowEditor {
             Some(OperationKind::DxfCreation) => {
                 self.process_dxf_creation(node, &source_paths, window, cx);
             }
-            Some(OperationKind::FlatPartsList) => {
+            Some(OperationKind::FlatListCreation) => {
                 self.process_flat_parts_list(window, cx);
             }
             _ => show_message_dialog(
@@ -1523,10 +1534,12 @@ fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .active(|style| style.bg(rgba(0x94a4dc58)))
         .rounded(px(6.0))
         .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
-        .text_size(px(11.0))
-        .line_height(px(11.0))
+        // Same font size as the search field (16px), in the placeholder ink
+        // color shared by the whole strip.
+        .text_size(px(16.0))
+        .line_height(px(16.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(hsla(0.60, 0.10, 0.80, 1.0))
+        .text_color(rgb(0x9FB3C8))
         .cursor_pointer()
         .child(label)
 }
@@ -1649,14 +1662,20 @@ impl Render for SwFlowEditor {
                                             .rounded(px(5.0))
                                             .bg(hsla(0.62, 0.18, 0.22, 1.0))
                                             .line_height(px(16.0))
+                                            // Typed text paints in the inherited text
+                                            // color (black by default); the placeholder
+                                            // and caret come from the projected editor
+                                            // style below.
+                                            .text_color(rgb(0x9FB3C8))
                                             .child(Input::new(&self.search_input)),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
                                             .whitespace_nowrap()
-                                            .text_size(px(11.0))
-                                            .text_color(hsla(0.60, 0.10, 0.80, 1.0))
+                                            // Same ink as the search text and placeholder.
+                                            .text_size(px(16.0))
+                                            .text_color(rgb(0x9FB3C8))
                                             .child(search_label),
                                     )
                                     .children(clear_search),

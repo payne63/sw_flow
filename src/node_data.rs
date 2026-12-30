@@ -203,27 +203,25 @@ pub(crate) enum OperationKind {
     Plans,
     Pdf,
     Print,
-    Bom,
     /// Flat-pattern DXF export of an assembly's sheet-metal parts, into the
     /// `dxf auto` folder next to the assembly file (SolidWorks automation).
     DxfCreation,
     /// Flat parts list: an Excel workbook built from the graph nodes alone,
     /// one row per item reference (parts, sub-assemblies, main assembly)
     /// with quantities summed across all assemblies on screen.
-    FlatPartsList,
+    FlatListCreation,
 }
 
 impl OperationKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Step => "STEP",
+            Self::Step => "Creation STEP",
             Self::Dxf => "DXF",
             Self::Plans => "Plans",
             Self::Pdf => "PDF",
-            Self::Print => "Impression",
-            Self::Bom => "Nomenclature",
+            Self::Print => "Impression Plans",
             Self::DxfCreation => "Creation Dxf",
-            Self::FlatPartsList => "Extraction à plat",
+            Self::FlatListCreation => "Creation Liste à plat",
         }
     }
 
@@ -235,9 +233,8 @@ impl OperationKind {
             Self::Plans,
             Self::Pdf,
             Self::Print,
-            Self::Bom,
             Self::DxfCreation,
-            Self::FlatPartsList,
+            Self::FlatListCreation,
         ]
         .into_iter()
         .find(|kind| kind.label() == label)
@@ -283,11 +280,10 @@ impl SolidWorksFileKind {
             ],
             Self::Drawing => &[OperationKind::Pdf, OperationKind::Dxf, OperationKind::Print],
             Self::Assembly => &[
-                OperationKind::Bom,
                 OperationKind::Step,
                 OperationKind::Plans,
                 OperationKind::DxfCreation,
-                OperationKind::FlatPartsList,
+                OperationKind::FlatListCreation,
             ],
         }
     }
