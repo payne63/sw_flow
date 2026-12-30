@@ -1398,24 +1398,36 @@ fn selection_bar(
         let canvas = canvas.read(cx);
         canvas.engine().view().is_collapsed(nodes[0])
     });
-    let items: [(&str, &str, bool, SelectionBarAction); 4] = [
+    let fold_label = if folded { "Dépliage" } else { "Pliage" };
+    // (id, displayed text, accessibility name, enabled, action). The delete
+    // item shows a heavy cross (U+2716) while its accessibility name stays
+    // "Supprimer" for tests and screen readers.
+    let items: [(&str, &str, &str, bool, SelectionBarAction); 4] = [
         (
             "properties",
+            "Prop.",
             "Propriétés",
             properties.is_some(),
             SelectionBarAction::Properties,
         ),
         (
             "fold",
-            if folded { "Dépliage" } else { "Pliage" },
+            fold_label,
+            fold_label,
             has_children,
             SelectionBarAction::ToggleFold,
         ),
         // Grouping needs at least two nodes; the frame it creates carries the
         // orange operations port, so a grouped operation applies to every
         // member file.
-        ("group", "Grouper", nodes.len() >= 2, SelectionBarAction::Group),
-        ("delete", "Supprimer", true, SelectionBarAction::Delete),
+        ("group", "Group", "Group", nodes.len() >= 2, SelectionBarAction::Group),
+        (
+            "delete",
+            "\u{2716}",
+            "Supprimer",
+            true,
+            SelectionBarAction::Delete,
+        ),
     ];
     // Dark palette, identical to the demo's.
     let surface = hsla(0.62, 0.22, 0.16, 1.0);
@@ -1432,14 +1444,14 @@ fn selection_bar(
         .border_color(border)
         .bg(surface)
         .shadow_md()
-        .children(items.into_iter().map(|(id, label, enabled, action)| {
+        .children(items.into_iter().map(|(id, label, aria, enabled, action)| {
             let host = host.clone();
             let nodes = nodes.clone();
             let properties = properties.clone();
             let button = div()
                 .id(format!("selection-bar-{id}"))
                 .test_support()
-                .aria_label(label)
+                .aria_label(aria)
                 .h(px(24.0))
                 .min_w(px(24.0))
                 .px(px(7.0))
