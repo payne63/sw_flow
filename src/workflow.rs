@@ -1,4 +1,4 @@
-use crate::node_data::NodeData;
+use crate::node_data::{NodeData, SolidWorksFileKind};
 use jellyflow::*;
 use std::collections::HashSet;
 
@@ -73,8 +73,10 @@ pub(crate) fn branch_lineage<N, E, P>(graph: &Graph<N, E, P>, root: NodeId) -> V
 /// Sheet-metal component file paths under the source node of an operation
 /// node: the operation's incoming wire identifies its source, and the
 /// source's whole branch lineage is scanned for BOM components flagged as
-/// sheet metal with a resolved document path. Empty when the operation has
-/// no incoming wire or no sheet-metal descendant.
+/// sheet metal with a resolved document path. A sheet-metal part wired
+/// directly as the source yields itself, so the DXF operation on a part is
+/// the same command as on an assembly. Empty when the operation has no
+/// incoming wire or no sheet-metal descendant.
 pub(crate) fn sheet_metal_paths_under(
     graph: &Graph<NodeData, (), ()>,
     operation_node: NodeId,
@@ -101,6 +103,12 @@ pub(crate) fn sheet_metal_paths_under(
                     sheet_metal,
                     ..
                 } if sheet_metal.is_sheet_metal => Some(path.clone()),
+                NodeData::SolidWorksInput {
+                    path,
+                    file_kind: SolidWorksFileKind::Part,
+                    sheet_metal,
+                    ..
+                } if sheet_metal.is_sheet_metal => Some(path.to_string_lossy().into_owned()),
                 _ => None,
             }
         })

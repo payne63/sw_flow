@@ -1,7 +1,9 @@
 use crate::bom::add_bom_nodes;
 use crate::flatlist::{collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
-use crate::operations::{DxfCreationOutcome, run_dxf_creation};
+use crate::operations::{
+    DxfCreationOutcome, StepCreationOutcome, run_dxf_creation, run_step_creation,
+};
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{canvas_appearance, create_node_renderer, edge_style};
 use crate::workflow::{
@@ -33,6 +35,10 @@ struct CreateOperationNode {
     source: NodeId,
     position: CanvasPoint,
     operation: OperationKind,
+    /// Menu label of the operation, which varies with the source (a lone tôle
+    /// exports one DXF, an assembly one per component). Stored on the created
+    /// node so the card shows the same name as the menu.
+    label: &'static str,
 }
 
 #[derive(Action, Clone, PartialEq)]
@@ -616,32 +622,83 @@ impl SwFlowEditor {
         if source_paths.is_empty() {
             return;
         }
-        // A grouped source offers the operations common to every member file,
-        // so the created operation applies to all of them. A single source
-        // keeps its file kind's full operation list.
-        let mut operations: Vec<OperationKind> = Vec::new();
-        for (index, path) in source_paths.iter().enumerate() {
-            let Some(file_kind) = SolidWorksFileKind::from_path(path) else {
-                return;
+        // Menu entries are (kind, label) pairs: the DXF entry depends on the
+        // source — none for a plain part (no flat pattern can be generated),
+        // a single DXF for a sheet-metal part (tôle), one per component for an
+        // assembly. A grouped source keeps the operations common to every
+        // member file and exports several files, hence the plural DXF label.
+        let entries: Vec<(OperationKind, &'static str)> = {
+            let store = self.entity_graph_store.read(cx);
+            let graph = store.graph();
+            // Sheet-metal flag of the graph node carrying each source path.
+            let sheet_metal_of = |path: &Path| -> Option<bool> {
+                graph.nodes.values().find_map(|node| match &node.data {
+                    NodeData::SolidWorksInput {
+                        path: node_path,
+                        sheet_metal,
+                        ..
+                    } if node_path.as_path() == path => Some(sheet_metal.is_sheet_metal),
+                    NodeData::BomComponent {
+                        file_path: Some(node_path),
+                        sheet_metal,
+                        ..
+                    } if Path::new(node_path) == path => Some(sheet_metal.is_sheet_metal),
+                    _ => None,
+                })
             };
-            if index == 0 {
-                operations.extend(file_kind.operations().iter().copied());
-            } else {
-                operations.retain(|operation| file_kind.operations().contains(operation));
+            let mut entries: Vec<(OperationKind, &'static str)> = Vec::new();
+            for (index, path) in source_paths.iter().enumerate() {
+                let Some(file_kind) = SolidWorksFileKind::from_path(path) else {
+                    return;
+                };
+                let is_sheet_metal = sheet_metal_of(path).unwrap_or(false);
+                let source_entries: Vec<(OperationKind, &'static str)> = match file_kind {
+                    // A tôle exports a single DXF, inserted after Creation STEP.
+                    SolidWorksFileKind::Part if is_sheet_metal => {
+                        let mut entries: Vec<(OperationKind, &'static str)> = file_kind
+                            .operations()
+                            .iter()
+                            .map(|kind| (*kind, kind.label()))
+                            .collect();
+                        entries.insert(1, (OperationKind::DxfCreation, "Creation DXF unique"));
+                        entries
+                    }
+                    _ => file_kind
+                        .operations()
+                        .iter()
+                        .map(|kind| (*kind, kind.label()))
+                        .collect(),
+                };
+                if index == 0 {
+                    entries.extend(source_entries);
+                } else {
+                    let kinds: Vec<OperationKind> =
+                        source_entries.iter().map(|(kind, _)| *kind).collect();
+                    entries.retain(|(kind, _)| kinds.contains(kind));
+                }
             }
-        }
-        if operations.is_empty() {
+            if source_paths.len() > 1 {
+                for (kind, label) in entries.iter_mut() {
+                    if *kind == OperationKind::DxfCreation {
+                        *label = "Creation des DXF";
+                    }
+                }
+            }
+            entries
+        };
+        if entries.is_empty() {
             return;
         }
 
         let mut menu = NativeMenu::new();
-        for operation in operations {
+        for (operation, label) in entries {
             menu = menu.menu(
-                format!("{}", operation.label()),
+                label.to_owned(),
                 Box::new(CreateOperationNode {
                     source: drop.from.node,
                     position: drop.canvas_pos,
                     operation,
+                    label,
                 }),
             );
         }
@@ -674,7 +731,7 @@ impl SwFlowEditor {
             return;
         }
 
-        let label = action.operation.label().to_owned();
+        let label = action.label.to_owned();
         let result = self.entity_graph_store.update(cx, |store, cx| {
             let result = store.transaction(|transaction| {
                 let node = Node::new(
@@ -967,8 +1024,9 @@ impl SwFlowEditor {
     }
 
     /// The "Process" button of an operation node: run the operation's action
-    /// on its source files. Creation Dxf and Extraction à plat have actions;
-    /// the other kinds show a not-yet-implemented notice.
+    /// on its source files. Creation Dxf (also "DXF" on a part: same command),
+    /// Creation STEP and Creation Liste à plat have actions; the other kinds
+    /// show a not-yet-implemented notice.
     pub(crate) fn process_operation(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         let data = self
             .entity_graph_store
@@ -981,8 +1039,11 @@ impl SwFlowEditor {
             return;
         };
         match OperationKind::from_label(&label) {
-            Some(OperationKind::DxfCreation) => {
+            Some(OperationKind::Dxf) | Some(OperationKind::DxfCreation) => {
                 self.process_dxf_creation(node, &source_paths, window, cx);
+            }
+            Some(OperationKind::Step) => {
+                self.process_step_creation(node, &source_paths, window, cx);
             }
             Some(OperationKind::FlatListCreation) => {
                 self.process_flat_parts_list(window, cx);
@@ -1134,6 +1195,108 @@ impl SwFlowEditor {
             Err(error) => {
                 eprintln!("Creation Dxf impossible : {error}");
                 show_message_dialog(window, cx, "Creation Dxf impossible", vec![error]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launch the STEP creation of an operation node: export each source file
+    /// to STEP AP214 next to its source, on a worker thread while the node's
+    /// card shows the current stage, then report the outcome.
+    fn process_step_creation(
+        &mut self,
+        node: NodeId,
+        source_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One run at a time per operation node: while a run is in flight the
+        // card shows its stage instead of the Process button.
+        if self.operation_stage(node).is_some() || source_paths.is_empty() {
+            return;
+        }
+        let file_paths: Vec<String> = source_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        // Immediate feedback on click, before the worker even starts.
+        self.set_operation_stage(node, "Démarrage…".to_owned(), cx);
+        let host = cx.entity().downgrade();
+        let progress = Arc::new(Mutex::new(OperationRunProgress {
+            stage: String::new(),
+            finished: false,
+        }));
+        let worker_progress = progress.clone();
+        window
+            .spawn(cx, async move |cx| {
+                // One synchronous block on one worker thread: the COM
+                // apartment, connection, export and shutdown all happen
+                // there, so no COM object ever crosses a thread boundary.
+                // Stage messages cross to the UI through the shared progress.
+                let worker = cx.background_executor().spawn(async move {
+                    let result = run_step_creation(&file_paths, |stage| {
+                        worker_progress.lock().unwrap().stage = stage.to_owned();
+                    });
+                    worker_progress.lock().unwrap().finished = true;
+                    result
+                });
+                // Forward the worker's stage messages to the node's card
+                // while the export runs.
+                let mut last_stage = String::new();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let (stage, finished) = {
+                        let state = progress.lock().unwrap();
+                        (state.stage.clone(), state.finished)
+                    };
+                    if finished {
+                        break;
+                    }
+                    if !stage.is_empty() && stage != last_stage {
+                        last_stage = stage.clone();
+                        let _ = cx.update(|_, cx| {
+                            let _ = host.update(cx, |this, cx| {
+                                this.set_operation_stage(node, stage, cx);
+                            });
+                        });
+                    }
+                }
+                let result = worker.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.clear_operation_stage(node, cx);
+                        this.on_step_creation_finished(result, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished STEP creation: export count and per-file failures,
+    /// or the error message.
+    fn on_step_creation_finished(
+        &mut self,
+        result: Result<StepCreationOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let mut lines = vec![format!(
+                    "{} fichier(s) exporté(s) en STEP AP214 à côté des fichiers sources.",
+                    outcome.exported
+                )];
+                if !outcome.failures.is_empty() {
+                    lines.push("Échecs :".to_owned());
+                    lines.extend(outcome.failures);
+                }
+                show_message_dialog(window, cx, "Creation STEP terminée", lines);
+            }
+            Err(error) => {
+                eprintln!("Creation STEP impossible : {error}");
+                show_message_dialog(window, cx, "Creation STEP impossible", vec![error]);
             }
         }
         cx.notify();

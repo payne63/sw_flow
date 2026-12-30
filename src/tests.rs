@@ -2317,8 +2317,20 @@ fn assembly_operations_include_flat_extraction() {
     let operations = SolidWorksFileKind::Assembly.operations();
     assert!(operations.contains(&OperationKind::DxfCreation));
     assert!(operations.contains(&OperationKind::FlatListCreation));
-    assert_eq!(OperationKind::DxfCreation.label(), "Creation Dxf");
+    // A plain part offers no DXF entry: no flat pattern can be generated.
+    assert!(!SolidWorksFileKind::Part
+        .operations()
+        .contains(&OperationKind::Dxf));
+    assert!(!SolidWorksFileKind::Part
+        .operations()
+        .contains(&OperationKind::DxfCreation));
+    assert_eq!(OperationKind::DxfCreation.label(), "Creation des DXF");
     assert_eq!(OperationKind::FlatListCreation.label(), "Creation Liste à plat");
+    // The DXF label varies with the source; every form maps back to the same
+    // kind, including the label of older saved graphs.
+    for label in ["Creation des DXF", "Creation DXF unique", "Creation Dxf"] {
+        assert_eq!(OperationKind::from_label(label), Some(OperationKind::DxfCreation));
+    }
     // Every kind round-trips through its label, which is how operation
     // nodes recover their kind when Process is clicked.
     for kind in [
@@ -2468,8 +2480,72 @@ fn sheet_metal_paths_under_finds_tole_components() {
     assert!(sheet_metal_paths_under(store.graph(), lonely).is_empty());
 }
 
+#[test]
+fn sheet_metal_paths_under_includes_a_sheet_metal_part_source() {
+    let mut store = CanvasStore::new(Graph::new());
+    // A sheet-metal part imported directly, wired as the operation's source:
+    // the DXF operation on a part is the same command as on an assembly.
+    let mut data = NodeData::input(PathBuf::from(r"G:\SW\tole.SLDPRT"));
+    data.set_sheet_metal(sw_file_direct_acces::SheetMetalInfo {
+        is_sheet_metal: true,
+        thickness: Some(2.0),
+        bends: Some(1),
+        flat_bounds: None,
+    });
+    let part = store
+        .add_node_with_ports(
+            Node::new("solidworks_input", CanvasPoint::new(100.0, 100.0), data).with_fixed_size(
+                CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT),
+            ),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(500.0, 100.0),
+                NodeData::Operation {
+                    label: "Creation Dxf".to_owned(),
+                    source_paths: vec![PathBuf::from(r"G:\SW\tole.SLDPRT")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == part && port.key == OPERATION_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == operation && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    store
+        .transaction(|transaction| {
+            transaction.add_edge(
+                Edge::between_ports(part, source_port, operation, target_port)
+                    .with_kind(EdgeKind::Flow),
+            )
+        })
+        .unwrap();
+
+    // The part itself is the only sheet-metal path.
+    assert_eq!(
+        sheet_metal_paths_under(store.graph(), operation),
+        vec![r"G:\SW\tole.SLDPRT".to_owned()]
+    );
+}
+
 #[gpui_kit::test]
-fn process_button_shows_not_implemented_dialog_for_step(cx: &mut gpui_kit::TestAppContext) {
+fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::TestAppContext) {
     cx.update(gpui_kit::init);
     let editor = Rc::new(RefCell::new(None));
     let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
@@ -2485,7 +2561,7 @@ fn process_button_shows_not_implemented_dialog_for_step(cx: &mut gpui_kit::TestA
     let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
     ui.refresh().unwrap();
 
-    // A STEP operation node: its action is not implemented yet.
+    // A Plans operation node: its action is not implemented yet.
     let operation = ui.update(|_window, cx| {
         let store = {
             let editor = editor.read(cx);
@@ -2498,7 +2574,7 @@ fn process_button_shows_not_implemented_dialog_for_step(cx: &mut gpui_kit::TestA
                         "operation",
                         CanvasPoint::new(100.0, 100.0),
                         NodeData::Operation {
-                            label: "STEP".to_owned(),
+                            label: "Plans".to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
                         },
                     )

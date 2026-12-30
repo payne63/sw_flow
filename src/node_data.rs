@@ -220,8 +220,22 @@ impl OperationKind {
             Self::Plans => "Plans",
             Self::Pdf => "PDF",
             Self::Print => "Impression Plans",
-            Self::DxfCreation => "Creation Dxf",
+            Self::DxfCreation => "Creation des DXF",
             Self::FlatListCreation => "Creation Liste à plat",
+        }
+    }
+
+    /// Every label that maps back to this kind when Process is clicked. The
+    /// DXF menu label varies with the source (a lone tôle exports one DXF, an
+    /// assembly one per component), and older saved graphs may carry the
+    /// previous "Creation Dxf" label.
+    fn matches_label(self, label: &str) -> bool {
+        match self {
+            Self::DxfCreation => matches!(
+                label,
+                "Creation des DXF" | "Creation DXF unique" | "Creation Dxf"
+            ),
+            _ => self.label() == label,
         }
     }
 
@@ -237,7 +251,7 @@ impl OperationKind {
             Self::FlatListCreation,
         ]
         .into_iter()
-        .find(|kind| kind.label() == label)
+        .find(|kind| kind.matches_label(label))
     }
 }
 
@@ -273,11 +287,10 @@ impl SolidWorksFileKind {
 
     pub(crate) fn operations(self) -> &'static [OperationKind] {
         match self {
-            Self::Part => &[
-                OperationKind::Step,
-                OperationKind::Dxf,
-                OperationKind::Plans,
-            ],
+            // A plain part cannot produce a flat-pattern DXF: no DXF entry.
+            // A sheet-metal part (tôle) gets its single-DXF entry from the
+            // wire-drop menu, which knows the node's sheet-metal flag.
+            Self::Part => &[OperationKind::Step, OperationKind::Plans],
             Self::Drawing => &[OperationKind::Pdf, OperationKind::Dxf, OperationKind::Print],
             Self::Assembly => &[
                 OperationKind::Step,
