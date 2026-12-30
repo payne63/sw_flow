@@ -27,9 +27,17 @@ pub(crate) fn file_node_ports(node: NodeId) -> [Port; 1] {
     [Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right)]
 }
 
+/// Ports of an operation node: a single input connector on the left, drawn
+/// orange at mid-height, where the incoming wire from the source node
+/// attaches. No white junction dots, no right-side connector.
+pub(crate) fn operation_node_ports(node: NodeId) -> [Port; 1] {
+    [Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left)]
+}
+
 pub(crate) const SOLIDWORKS_NODE_WIDTH: f32 = 260.0;
 pub(crate) const SOLIDWORKS_NODE_HEIGHT: f32 = 120.0;
-pub(crate) const OPERATION_NODE_WIDTH: f32 = 260.0;
+/// Operation nodes share the part (BOM) nodes' width.
+pub(crate) const OPERATION_NODE_WIDTH: f32 = BOM_NODE_WIDTH;
 pub(crate) const OPERATION_NODE_HEIGHT: f32 = 84.0;
 pub(crate) const BOM_NODE_WIDTH: f32 = 220.0;
 pub(crate) const BOM_NODE_HEIGHT: f32 = 112.0;
@@ -54,4 +62,38 @@ pub(crate) fn branch_lineage<N, E, P>(graph: &Graph<N, E, P>, root: NodeId) -> V
         );
     }
     lineage
+}
+
+/// Sheet-metal component file paths under the source node of an operation
+/// node: the operation's incoming wire identifies its source, and the
+/// source's whole branch lineage is scanned for BOM components flagged as
+/// sheet metal with a resolved document path. Empty when the operation has
+/// no incoming wire or no sheet-metal descendant.
+pub(crate) fn sheet_metal_paths_under(
+    graph: &Graph<NodeData, (), ()>,
+    operation_node: NodeId,
+) -> Vec<String> {
+    let Some(source) = graph
+        .edges
+        .values()
+        .find(|edge| edge.target == operation_node)
+        .map(|edge| edge.source)
+    else {
+        return Vec::new();
+    };
+    branch_lineage(graph, source)
+        .into_iter()
+        .filter_map(|id| {
+            let node = graph.nodes.get(&id)?;
+            match &node.data {
+                NodeData::BomComponent {
+                    file_path: Some(path),
+                    is_assembly: false,
+                    sheet_metal,
+                    ..
+                } if sheet_metal.is_sheet_metal => Some(path.clone()),
+                _ => None,
+            }
+        })
+        .collect()
 }

@@ -1,11 +1,13 @@
 use crate::bom::add_bom_nodes;
-use crate::editor::{SwFlowEditor, format_measure, search_nodes, show_load_error_dialog};
-use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
+use crate::editor::{SwFlowEditor, format_measure, search_nodes, show_message_dialog};
+use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
+use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
-use crate::renderer::{canvas_appearance, create_node_renderer};
+use crate::renderer::{canvas_appearance, create_node_renderer, node_is_operation};
 use crate::workflow::{
-    branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore,
-    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
+    branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
+    BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
@@ -90,7 +92,7 @@ fn fixed_node_visual_size_matches_geometry_when_zoomed_out(cx: &mut gpui_kit::Te
     let captured = rects.clone();
     let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
         captured.borrow_mut().push(ctx.item.screen_rect());
-        create_node_renderer()(store, ctx, window, cx)
+        create_node_renderer(None)(store, ctx, window, cx)
     });
     let window = cx.open_window(
         gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
@@ -181,7 +183,7 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
                 SOLIDWORKS_NODE_WIDTH,
                 SOLIDWORKS_NODE_HEIGHT,
             )),
-            workflow_ports(NodeId::new()),
+            file_node_ports(NodeId::new()),
         )
         .unwrap();
     let target = store
@@ -195,14 +197,14 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
-            workflow_ports(NodeId::new()),
+            operation_node_ports(NodeId::new()),
         )
         .unwrap();
     let source_port = store
         .graph()
         .ports
         .values()
-        .find(|port| port.node == source && port.key == OUTPUT_PORT_KEY)
+        .find(|port| port.node == source && port.key == OPERATION_PORT_KEY)
         .unwrap()
         .id;
     let target_port = store
@@ -225,11 +227,20 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
         .unwrap();
     let edge = store.graph().edges.values().next().unwrap().id;
     let store = cx.new(|_| store);
-    let rect = Rc::new(RefCell::new(ViewRect::default()));
-    let captured = rect.clone();
+    // Capture each node's screen rect separately: the two nodes have
+    // different widths now.
+    let source_rect = Rc::new(RefCell::new(ViewRect::default()));
+    let target_rect = Rc::new(RefCell::new(ViewRect::default()));
+    let (captured_source, captured_target) = (source_rect.clone(), target_rect.clone());
     let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
-        *captured.borrow_mut() = ctx.item.screen_rect();
-        create_node_renderer()(store, ctx, window, cx)
+        let rect = ctx.item.screen_rect();
+        if ctx.item.id == source {
+            *captured_source.borrow_mut() = rect;
+        }
+        if ctx.item.id == target {
+            *captured_target.borrow_mut() = rect;
+        }
+        create_node_renderer(None)(store, ctx, window, cx)
     });
     let window = cx.open_window(
         gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
@@ -238,8 +249,10 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
     let canvas = window.root(cx).unwrap();
     let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
     ui.refresh().unwrap();
-    let initial = *rect.borrow();
-    assert!((initial.size.width - SOLIDWORKS_NODE_WIDTH).abs() < 0.01);
+    let initial_source = *source_rect.borrow();
+    let initial_target = *target_rect.borrow();
+    assert!((initial_source.size.width - SOLIDWORKS_NODE_WIDTH).abs() < 0.01);
+    assert!((initial_target.size.width - OPERATION_NODE_WIDTH).abs() < 0.01);
     ui.read(|cx| {
         let canvas = canvas.read(cx);
         let engine = canvas.engine();
@@ -265,13 +278,15 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
         canvas.update(cx, |canvas, cx| canvas.set_zoom(2.0, None, window, cx));
     });
     ui.refresh().unwrap();
-    let zoomed = *rect.borrow();
-    assert!((zoomed.size.width - initial.size.width * 2.0).abs() < 0.01);
-    assert!((zoomed.size.height - initial.size.height * 2.0).abs() < 0.01);
+    let zoomed_source = *source_rect.borrow();
+    let zoomed_target = *target_rect.borrow();
+    assert!((zoomed_source.size.width - initial_source.size.width * 2.0).abs() < 0.01);
+    assert!((zoomed_target.size.width - initial_target.size.width * 2.0).abs() < 0.01);
+    assert!((zoomed_target.size.height - initial_target.size.height * 2.0).abs() < 0.01);
 }
 
 #[test]
-fn workflow_nodes_have_left_input_and_right_output_ports() {
+fn operation_nodes_have_a_single_left_input_port() {
     let mut store = CanvasStore::new(Graph::new());
     let node = store
         .add_node_with_ports(
@@ -283,28 +298,137 @@ fn workflow_nodes_have_left_input_and_right_output_ports() {
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
             ),
-            workflow_ports(NodeId::new()),
+            operation_node_ports(NodeId::new()),
         )
         .unwrap();
     let ports: Vec<_> = store.graph().node_ports(node).collect();
-    assert_eq!(ports.len(), 3);
+    // A single connector: the input port on the left, drawn orange, where
+    // the incoming wire attaches. No white junction ports, no right side.
+    assert_eq!(ports.len(), 1);
     assert!(ports.iter().any(|port| {
         port.key == INPUT_PORT_KEY
             && port.direction == PortDirection::In
             && port.side == Some(HandlePosition::Left)
     }));
-    assert!(ports.iter().any(|port| {
-        port.key == OUTPUT_PORT_KEY
-            && port.direction == PortDirection::Out
-            && port.side == Some(HandlePosition::Right)
-    }));
-    // The dedicated operations connector, independent from the hierarchy-side
-    // `out` port: only a wire dragged from it opens the operation menu.
-    assert!(ports.iter().any(|port| {
-        port.key == OPERATION_PORT_KEY
-            && port.direction == PortDirection::Out
-            && port.side == Some(HandlePosition::Right)
-    }));
+    // Operation nodes share the part (BOM) nodes' width.
+    assert_eq!(OPERATION_NODE_WIDTH, BOM_NODE_WIDTH);
+}
+
+#[test]
+fn dotted_wire_style_targets_operation_nodes_only() {
+    let mut store = CanvasStore::new(Graph::new());
+    let operation = store
+        .add_node(Node::new(
+            "operation",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::Operation {
+                label: "STEP".to_owned(),
+                source_paths: vec![PathBuf::from("assembly.sldasm")],
+            },
+        ))
+        .unwrap();
+    let part = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+    // Only the wires whose target is an operation node switch to the
+    // dotted style; every other wire keeps the default solid stroke.
+    assert!(node_is_operation(&store, operation));
+    assert!(!node_is_operation(&store, part));
+}
+
+#[gpui_kit::test]
+fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::Operation {
+                    label: "STEP".to_owned(),
+                    source_paths: vec![PathBuf::from("assembly.sldasm")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    // Capture the node's screen rect so the dot assertions stay valid
+    // whatever the viewport offset is.
+    let node_rect = Rc::new(RefCell::new(ViewRect::default()));
+    let captured_rect = node_rect.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        if ctx.item.id == operation {
+            *captured_rect.borrow_mut() = ctx.item.screen_rect();
+        }
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("op-dot-test", store.clone(), renderer, cx)
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rect = *node_rect.borrow();
+    let dots = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .filter_map(|quad| {
+                let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                // Port dots are 10px squares; the Process button (~50x20)
+                // and the card itself are far outside this range.
+                (bounds.size.width >= 6.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 6.0
+                    && bounds.size.height <= 16.0)
+                    .then(|| bounds)
+            })
+            .collect::<Vec<_>>()
+    });
+    let dot_size = 10.0_f32;
+    let centers: Vec<(f32, f32)> = dots
+        .iter()
+        .map(|bounds| {
+            (
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            )
+        })
+        .collect();
+    let near = |target: (f32, f32)| {
+        centers
+            .iter()
+            .any(|center| (center.0 - target.0).abs() < 3.0 && (center.1 - target.1).abs() < 3.0)
+    };
+    // Single connector: middle of the left side, drawn orange.
+    let left_middle = (
+        rect.origin.x + dot_size / 2.0,
+        rect.origin.y + (rect.size.height - dot_size) * 0.5 + dot_size / 2.0,
+    );
+    assert!(
+        near(left_middle),
+        "no connector dot at middle-left {left_middle:?}: {centers:?}"
+    );
+    // No dot anywhere on the right side (neither at the middle nor at the
+    // old upper operation-dot position).
+    let right_x = rect.origin.x + rect.size.width - dot_size / 2.0;
+    assert!(
+        !centers
+            .iter()
+            .any(|center| (center.0 - right_x).abs() < 3.0),
+        "unexpected dot on the right side: {centers:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -1085,7 +1209,7 @@ fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext
             jellyflow_gpui_kit::FlowCanvas::new(
                 "badge-layout",
                 store.clone(),
-                create_node_renderer(),
+                create_node_renderer(None),
                 cx,
             )
         },
@@ -1277,7 +1401,7 @@ fn fit_view_frames_distant_nodes(cx: &mut gpui_kit::TestAppContext) {
     let window = cx.open_window(
         gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
         move |_, cx| {
-            jellyflow_gpui_kit::FlowCanvas::new("fit-test", store.clone(), create_node_renderer(), cx)
+            jellyflow_gpui_kit::FlowCanvas::new("fit-test", store.clone(), create_node_renderer(None), cx)
         },
     );
     let canvas = window.root(cx).unwrap();
@@ -1433,7 +1557,7 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
             jellyflow_gpui_kit::FlowCanvas::new(
                 "file-node-dots",
                 store.clone(),
-                create_node_renderer(),
+                create_node_renderer(None),
                 cx,
             )
         },
@@ -1712,7 +1836,7 @@ fn graph_json_round_trip_preserves_the_whole_graph() {
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
-            workflow_ports(NodeId::new()),
+            operation_node_ports(NodeId::new()),
         )
         .unwrap();
     let source_port = store
@@ -1820,10 +1944,11 @@ fn load_error_dialog_shows_the_reason(cx: &mut gpui_kit::TestAppContext) {
     ui.refresh().unwrap();
 
     ui.update(|window, cx| {
-        show_load_error_dialog(
+        show_message_dialog(
             window,
             cx,
-            "Version de sauvegarde inattendue : ce fichier est en version 99.".to_owned(),
+            "Impossible de charger le graphe",
+            vec!["Version de sauvegarde inattendue : ce fichier est en version 99.".to_owned()],
         );
     });
     ui.update(|window, cx| {
@@ -1952,4 +2077,346 @@ fn loading_a_saved_graph_replaces_the_canvas_content(cx: &mut gpui_kit::TestAppC
         assert!(!store.can_undo());
         assert_eq!(editor.search_input.read(cx).value().as_str(), "");
     });
+}
+
+#[test]
+fn assembly_operations_include_flat_extraction() {
+    let operations = SolidWorksFileKind::Assembly.operations();
+    assert!(operations.contains(&OperationKind::DxfCreation));
+    assert!(operations.contains(&OperationKind::FlatPartsList));
+    assert_eq!(OperationKind::DxfCreation.label(), "Creation Dxf");
+    assert_eq!(OperationKind::FlatPartsList.label(), "Extraction à plat");
+    // Every kind round-trips through its label, which is how operation
+    // nodes recover their kind when Process is clicked.
+    for kind in [
+        OperationKind::Step,
+        OperationKind::Dxf,
+        OperationKind::Plans,
+        OperationKind::Pdf,
+        OperationKind::Print,
+        OperationKind::Bom,
+        OperationKind::DxfCreation,
+        OperationKind::FlatPartsList,
+    ] {
+        assert_eq!(OperationKind::from_label(kind.label()), Some(kind));
+    }
+    assert_eq!(OperationKind::from_label("Inexistant"), None);
+}
+
+#[test]
+fn sheet_metal_paths_under_finds_tole_components() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from("root.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let mut tole = component("tole", "tole@Root", false, vec![]);
+    tole.file_path = Some(r"G:\SW\tole.SLDPRT".to_owned());
+    tole.sheet_metal = sw_file_direct_acces::SheetMetalInfo {
+        is_sheet_metal: true,
+        thickness: Some(2.0),
+        bends: Some(1),
+        flat_bounds: None,
+    };
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        sw_file_direct_acces::Assembly {
+            name: "Root".to_owned(),
+            configuration: "Default".to_owned(),
+            configurations: vec!["Default".to_owned()],
+            properties: CustomProperties::new(),
+            components: vec![tole, component("Bolt", "bolt@Root", false, vec![])],
+        },
+        CanvasPoint::new(500.0, 100.0),
+    )
+    .unwrap();
+    // An Extraction à plat operation node wired from the assembly's orange port.
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(900.0, 100.0),
+                NodeData::Operation {
+                    label: "Creation Dxf".to_owned(),
+                    source_paths: vec![PathBuf::from("root.SLDASM")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == assembly_node && port.key == OPERATION_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == operation && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    store
+        .transaction(|transaction| {
+            transaction.add_edge(
+                Edge::between_ports(assembly_node, source_port, operation, target_port)
+                    .with_kind(EdgeKind::Flow),
+            )
+        })
+        .unwrap();
+
+    // Only the sheet-metal component's document path comes back.
+    assert_eq!(
+        sheet_metal_paths_under(store.graph(), operation),
+        vec![r"G:\SW\tole.SLDPRT".to_owned()]
+    );
+
+    // An operation node with no incoming wire has no source to scan.
+    let lonely = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(900.0, 300.0),
+                NodeData::Operation {
+                    label: "Creation Dxf".to_owned(),
+                    source_paths: vec![PathBuf::from("root.SLDASM")],
+                },
+            ),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    assert!(sheet_metal_paths_under(store.graph(), lonely).is_empty());
+}
+
+#[gpui_kit::test]
+fn process_button_shows_not_implemented_dialog_for_step(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    // A STEP operation node: its action is not implemented yet.
+    let operation = ui.update(|_window, cx| {
+        let store = {
+            let editor = editor.read(cx);
+            editor.entity_graph_store.clone()
+        };
+        store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            label: "STEP".to_owned(),
+                            source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    // The Process button is painted on the operation card; click it.
+    let position = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some("Process"))
+                .expect("Process button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // The not-implemented notice opens, and the node is untouched.
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(dialog_open, "the not-implemented dialog opens");
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        assert!(store.graph().nodes.contains_key(&operation));
+    });
+}
+
+/// A BOM part node with a reference and designation.
+fn part_node(reference: &str, designation: &str, quantity: u32) -> NodeData {
+    let mut properties = CustomProperties::new();
+    properties.insert("Référence".to_owned(), Some(reference.to_owned()));
+    properties.insert("Description".to_owned(), Some(designation.to_owned()));
+    NodeData::BomComponent {
+        name: reference.to_owned(),
+        path: format!("{reference}@Root"),
+        file_path: Some(format!(r"G:\SW\{reference}.SLDPRT")),
+        is_assembly: false,
+        suppressed: false,
+        hidden: false,
+        quantity,
+        properties,
+        sheet_metal: Default::default(),
+    }
+}
+
+#[test]
+fn flat_part_rows_include_parts_and_assemblies() {
+    let mut store = CanvasStore::new(Graph::new());
+    // The main assembly input node counts once.
+    let mut main_properties = CustomProperties::new();
+    main_properties.insert("Référence".to_owned(), Some("REF-000".to_owned()));
+    main_properties.insert("Description".to_owned(), Some("Assemblage principal".to_owned()));
+    store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::SolidWorksInput {
+                path: PathBuf::from(r"G:\SW\root.SLDASM"),
+                file_kind: SolidWorksFileKind::Assembly,
+                properties: main_properties,
+                sheet_metal: Default::default(),
+            },
+        ))
+        .unwrap();
+    // The same part reference in two "assemblies": quantities must sum.
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            part_node("REF-001", "Support", 2),
+        ))
+        .unwrap();
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            part_node("REF-001", "Support", 3),
+        ))
+        .unwrap();
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            part_node("REF-002", "Equerre", 1),
+        ))
+        .unwrap();
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            part_node("REF-003", "Axe", 7),
+        ))
+        .unwrap();
+    // A sub-assembly is listed too, with its own quantity.
+    let mut sub = part_node("REF-004", "Sous-ensemble", 4);
+    if let NodeData::BomComponent { is_assembly, .. } = &mut sub {
+        *is_assembly = true;
+    }
+    store
+        .add_node(Node::new("bom_component", CanvasPoint::new(0.0, 0.0), sub))
+        .unwrap();
+
+    // Parts, sub-assemblies and the main assembly are all listed, one row
+    // per reference, quantities summed.
+    let rows = collect_flat_part_rows(store.graph());
+    assert_eq!(
+        rows,
+        vec![
+            FlatPartRow {
+                reference: "REF-000".to_owned(),
+                designation: "Assemblage principal".to_owned(),
+                quantity: 1,
+            },
+            FlatPartRow {
+                reference: "REF-001".to_owned(),
+                designation: "Support".to_owned(),
+                quantity: 5,
+            },
+            FlatPartRow {
+                reference: "REF-002".to_owned(),
+                designation: "Equerre".to_owned(),
+                quantity: 1,
+            },
+            FlatPartRow {
+                reference: "REF-003".to_owned(),
+                designation: "Axe".to_owned(),
+                quantity: 7,
+            },
+            FlatPartRow {
+                reference: "REF-004".to_owned(),
+                designation: "Sous-ensemble".to_owned(),
+                quantity: 4,
+            },
+        ]
+    );
+}
+
+#[test]
+fn flat_parts_excel_file_is_written() {
+    let rows = vec![
+        FlatPartRow {
+            reference: "REF-001".to_owned(),
+            designation: "Support".to_owned(),
+            quantity: 5,
+        },
+        FlatPartRow {
+            reference: "REF-002".to_owned(),
+            designation: "Equerre".to_owned(),
+            quantity: 1,
+        },
+    ];
+    let path = std::env::temp_dir().join(format!("sw_flow_flatlist_{}.xlsx", std::process::id()));
+    write_flat_parts_excel(&rows, &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    // A real xlsx is a zip archive with substantial content.
+    assert_eq!(&bytes[0..2], b"PK", "xlsx is a zip archive");
+    assert!(bytes.len() > 500, "workbook has content ({} bytes)", bytes.len());
 }

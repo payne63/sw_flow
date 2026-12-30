@@ -1,11 +1,13 @@
 use crate::bom::add_bom_nodes;
+use crate::flatlist::{collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
+use crate::operations::{DxfCreationOutcome, run_dxf_creation};
 use crate::persistence::{SavedGraph, load_graph_from_path};
-use crate::renderer::{canvas_appearance, create_node_renderer};
+use crate::renderer::{canvas_appearance, create_node_renderer, edge_style};
 use crate::workflow::{
-    branch_lineage, file_node_ports, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore,
-    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY,
-    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
+    BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT,
+    OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -184,14 +186,25 @@ fn node_properties_content(
         )
 }
 
-/// Error dialog shown when a graph file cannot be loaded (unreadable file,
-/// foreign format, unexpected save version, corrupt JSON, invalid graph):
-/// the user sees the reason instead of a silent console log.
-pub(crate) fn show_load_error_dialog(window: &mut Window, cx: &mut App, message: String) {
+/// Message dialog with a single "Fermer" button: load errors, operation
+/// results, not-yet-implemented notices. Each line is its own div so
+/// multi-line messages render predictably.
+pub(crate) fn show_message_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: &'static str,
+    lines: Vec<String>,
+) {
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
-            .title("Impossible de charger le graphe")
-            .child(DialogContent::new().child(div().child(message.clone())))
+            .title(title)
+            .child(DialogContent::new().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(lines.iter().map(|line| div().child(line.clone()))),
+            ))
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().trigger(|button: Button| button.label("Fermer"))),
@@ -254,9 +267,16 @@ impl SwFlowEditor {
         // handle, the same way the study-canvas demo passes its workspace.
         let weak_self = cx.entity().downgrade();
         let canvas = cx.new(|cx| {
-            FlowCanvas::new("id", xgraph_store.clone(), create_node_renderer(), cx)
+            FlowCanvas::new(
+                "id",
+                xgraph_store.clone(),
+                create_node_renderer(Some(weak_self.clone())),
+                cx,
+            )
                 .with_profile(canvas_profile)
                 .with_appearance(canvas_appearance())
+                // Wires arriving at an operation node are drawn dotted.
+                .with_edge_style_resolver(edge_style_resolver(edge_style))
                 .with_selection_overlay_renderer(selection_overlay_renderer(
                     move |store: &Entity<CanvasStore>,
                           ctx: &SelectionOverlayContext,
@@ -642,7 +662,7 @@ impl SwFlowEditor {
                 )
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
                 let target =
-                    transaction.add_node_with_ports(node, workflow_ports(NodeId::new()))?;
+                    transaction.add_node_with_ports(node, operation_node_ports(NodeId::new()))?;
                 // The wire starts at the orange operations port, not at the
                 // hierarchy-side `out` dot.
                 let source_port = transaction
@@ -809,7 +829,12 @@ impl SwFlowEditor {
                     Err(error) => {
                         eprintln!("Impossible de charger le graphe: {error}");
                         let _ = cx.update(|window, cx| {
-                            show_load_error_dialog(window, cx, error);
+                            show_message_dialog(
+                                window,
+                                cx,
+                                "Impossible de charger le graphe",
+                                vec![error],
+                            );
                         });
                         return;
                     }
@@ -895,7 +920,12 @@ impl SwFlowEditor {
         });
         if let Err(error) = result {
             eprintln!("Impossible de charger le graphe: {error}");
-            show_load_error_dialog(window, cx, error.to_string());
+            show_message_dialog(
+                window,
+                cx,
+                "Impossible de charger le graphe",
+                vec![error.to_string()],
+            );
             return;
         }
         let restored = view.is_some_and(|view| {
@@ -909,6 +939,178 @@ impl SwFlowEditor {
         self.clear_search(window, cx);
         cx.notify();
         cx.refresh_windows();
+    }
+
+    /// The "Process" button of an operation node: run the operation's action
+    /// on its source files. Creation Dxf and Extraction à plat have actions;
+    /// the other kinds show a not-yet-implemented notice.
+    pub(crate) fn process_operation(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let data = self
+            .entity_graph_store
+            .read(cx)
+            .graph()
+            .nodes
+            .get(&node)
+            .map(|node| node.data.clone());
+        let Some(NodeData::Operation { label, source_paths }) = data else {
+            return;
+        };
+        match OperationKind::from_label(&label) {
+            Some(OperationKind::DxfCreation) => {
+                self.process_dxf_creation(node, &source_paths, window, cx);
+            }
+            Some(OperationKind::FlatPartsList) => {
+                self.process_flat_parts_list(window, cx);
+            }
+            _ => show_message_dialog(
+                window,
+                cx,
+                "Opération non implémentée",
+                vec![format!("L'opération « {label} » n'est pas encore implémentée.")],
+            ),
+        }
+    }
+
+    /// Launch the flat-pattern DXF creation of an assembly operation: collect
+    /// the sheet-metal component paths under the operation's source node,
+    /// then run the COM export on a worker thread and report the outcome.
+    fn process_dxf_creation(
+        &mut self,
+        node: NodeId,
+        source_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(assembly_path) = source_paths.first() else {
+            return;
+        };
+        let assembly_path = assembly_path.to_string_lossy().into_owned();
+        let sheet_metal_paths = {
+            let store = self.entity_graph_store.read(cx);
+            sheet_metal_paths_under(store.graph(), node)
+        };
+        if sheet_metal_paths.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Creation Dxf",
+                vec!["Aucune pièce de tôlerie trouvée sous le nœud source de cette opération."
+                    .to_owned()],
+            );
+            return;
+        }
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                // One synchronous block on one worker thread: the COM
+                // apartment, connection, export and shutdown all happen
+                // there, so no COM object ever crosses a thread boundary.
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { run_dxf_creation(&assembly_path, &sheet_metal_paths) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.on_dxf_creation_finished(result, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished DXF creation: success summary (output folder,
+    /// export count, per-file failures) or the error message.
+    fn on_dxf_creation_finished(
+        &mut self,
+        result: Result<DxfCreationOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let mut lines = vec![format!(
+                    "{} fichier(s) exporté(s) vers « {} ».",
+                    outcome.exported,
+                    outcome.output_directory.display()
+                )];
+                if !outcome.failures.is_empty() {
+                    lines.push("Échecs :".to_owned());
+                    lines.extend(outcome.failures);
+                }
+                show_message_dialog(window, cx, "Creation Dxf terminée", lines);
+            }
+            Err(error) => {
+                eprintln!("Creation Dxf impossible : {error}");
+                show_message_dialog(window, cx, "Creation Dxf impossible", vec![error]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launch the flat parts list: collect the rows from the graph nodes,
+    /// ask where to save the Excel workbook, then write it on a worker
+    /// thread and report the outcome. No SolidWorks automation involved.
+    fn process_flat_parts_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = {
+            let store = self.entity_graph_store.read(cx);
+            collect_flat_part_rows(store.graph())
+        };
+        if rows.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Extraction à plat",
+                vec!["Aucune pièce dans le graphe.".to_owned()],
+            );
+            return;
+        }
+        let row_count = rows.len();
+        let directory = std::env::current_dir().unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some("liste_pieces_a_plat.xlsx"));
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(path))) = receiver.await else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { write_flat_parts_excel(&rows, &path).map(|_| path) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.on_flat_parts_list_finished(result, row_count, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished flat parts list: the written file and row count, or
+    /// the error message.
+    fn on_flat_parts_list_finished(
+        &mut self,
+        result: Result<PathBuf, String>,
+        row_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(path) => show_message_dialog(
+                window,
+                cx,
+                "Extraction à plat terminée",
+                vec![format!(
+                    "{row_count} référence(s) écrite(s) dans « {} ».",
+                    path.display()
+                )],
+            ),
+            Err(error) => {
+                eprintln!("Extraction à plat impossible : {error}");
+                show_message_dialog(window, cx, "Extraction à plat impossible", vec![error]);
+            }
+        }
+        cx.notify();
     }
 
     fn on_file_dropped(

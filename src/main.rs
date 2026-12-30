@@ -1,6 +1,8 @@
 mod bom;
 mod editor;
+mod flatlist;
 mod node_data;
+mod operations;
 mod persistence;
 mod renderer;
 mod workflow;

@@ -6,6 +6,7 @@
 //! folds, selection) so a loaded graph reappears exactly as it was saved.
 
 use crate::node_data::NodeData;
+#[cfg(test)]
 use crate::workflow::CanvasStore;
 use jellyflow::{Graph, ViewState};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,9 @@ impl SavedGraph {
 }
 
 /// Serialize the store's graph (and view state) to `path` as pretty JSON.
+/// Test helper: the interactive save handler snapshots on the foreground and
+/// writes on a worker thread instead.
+#[cfg(test)]
 pub(crate) fn save_graph_to_path(
     store: &CanvasStore,
     view: Option<ViewState>,

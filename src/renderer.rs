@@ -1,4 +1,5 @@
 use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
+use crate::editor::SwFlowEditor;
 use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY};
 
 /// Vertical ratio along the node side for the orange operations dot: above
@@ -6,6 +7,7 @@ use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PO
 /// visually independent.
 const OPERATION_PORT_RATIO: f32 = 0.22;
 use gpui_kit::base::StyledExt;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
@@ -16,8 +18,40 @@ pub(crate) fn canvas_appearance() -> CanvasAppearance {
         .with_chrome(CanvasChromeStyle::gpui_defaults().with_focus_rings([(0.0, 2.0); 2]))
 }
 
-pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
-    node_renderer_mut(|store, ctx, _window, cx| {
+/// Style resolver for the canvas wires: the links that arrive at an operation
+/// node are drawn as a dotted line, so operation wires stay visually distinct
+/// from the solid hierarchy branch lines. Every other wire keeps the default
+/// solid stroke.
+pub(crate) fn edge_style(
+    store: &Entity<CanvasStore>,
+    target: &EdgeStyleTarget,
+    cx: &App,
+) -> jellyflow_gpui_kit::EdgeStyle {
+    if let EdgeStyleTarget::Edge { target: node, .. } = target {
+        if node_is_operation(store.read(cx), *node) {
+            // Round cap + near-zero dash: the wire reads as a row of dots.
+            return jellyflow_gpui_kit::EdgeStyle::new()
+                .with_dash(0.5, 5.0)
+                .with_cap(StrokeCap::Round);
+        }
+    }
+    jellyflow_gpui_kit::EdgeStyle::new()
+}
+
+/// True when `node` is an operation node: only the wires reaching those
+/// nodes switch to the dotted style.
+pub(crate) fn node_is_operation(store: &CanvasStore, node: NodeId) -> bool {
+    store
+        .graph()
+        .nodes
+        .get(&node)
+        .is_some_and(|node| matches!(node.data, NodeData::Operation { .. }))
+}
+
+pub(crate) fn create_node_renderer(
+    host: Option<WeakEntity<SwFlowEditor>>,
+) -> NodeRenderer<CanvasStore> {
+    node_renderer_mut(move |store, ctx, _window, cx| {
         let graph: &CanvasStore = store.read(cx);
         let node = graph.graph().nodes.get(&ctx.item.id).unwrap();
         let kind = node.kind.clone();
@@ -182,31 +216,70 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                             })
                     }))
             }
-            NodeData::Operation { .. } => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .p(px(scale(12.0)))
-                .gap(px(scale(8.0)))
-                .rounded(px(scale(8.0)))
-                // Orange identity for operation nodes: soft orange fill with
-                // a vivid orange border, same lightness relationship as the
-                // other node kinds.
-                .bg(rgb(0xE0A552))
-                .border_1()
-                .border_color(rgb(0xE67E22))
-                .text_color(rgb(0xECEFF4))
-                .child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .font_bold()
-                        .text_size(px(font(15.0)))
-                        .text_color(rgb(0xFFFFFF))
-                        .truncate()
-                        .child(node.data.display_name()),
-                )
-                .child(div().text_size(px(font(11.0))).child(kind)),
+            NodeData::Operation { .. } => {
+                // "Process" launches the operation's action on its source
+                // files. ctx.nodrag keeps the press on the button instead of
+                // dragging the parent card.
+                let host = host.clone();
+                let node_id = ctx.item.id;
+                let process_button = div()
+                    .id(format!("process-{node_id:?}"))
+                    .test_support()
+                    .aria_label("Process")
+                    .flex_none()
+                    .px(px(scale(8.0)))
+                    .h(px(scale(20.0)))
+                    .rounded(px(scale(5.0)))
+                    .bg(rgb(0xE67E22))
+                    .text_color(rgb(0xFFFFFF))
+                    .font_bold()
+                    .text_size(px(font(10.0)))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xF5B041)))
+                    .on_click(move |_, window, cx| {
+                        if let Some(host) = &host {
+                            let _ = host.update(cx, |this, cx| {
+                                this.process_operation(node_id, window, cx);
+                            });
+                        }
+                    })
+                    .child("Process");
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .p(px(scale(12.0)))
+                    .gap(px(scale(8.0)))
+                    .rounded(px(scale(8.0)))
+                    // Orange identity for operation nodes: soft orange fill with
+                    // a vivid orange border, same lightness relationship as the
+                    // other node kinds.
+                    .bg(rgb(0xE0A552))
+                    .border_1()
+                    .border_color(rgb(0xE67E22))
+                    .text_color(rgb(0xECEFF4))
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .font_bold()
+                            .text_size(px(font(15.0)))
+                            .text_color(rgb(0xFFFFFF))
+                            .truncate()
+                            .child(node.data.display_name()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(scale(6.0)))
+                            .child(div().text_size(px(font(11.0))).child(kind))
+                            .child(ctx.nodrag(process_button)),
+                    )
+            }
             // Encompassing frame: a quiet backdrop behind its members (the
             // node sits at z_index -1), titled with the grouped file count.
             NodeData::Group { label, source_paths } => div()
@@ -273,30 +346,44 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
             div().child(handle).child(dot(side, ratio, fill, border))
         };
         let hierarchy_dot = (rgb(0xE8F4EE), rgb(0x57B894));
+        let orange_dot = (rgb(0xE67E22), rgb(0xF5B041));
         // Hierarchy-side dots on every node: they mark where the derived
         // branch lines attach (side centers). File nodes carry no in/out
         // ports, so their dots are pure decoration and dragging them moves
-        // the node instead of starting a wire; operation and group nodes
-        // still own the ports and record their bounds for hit-testing.
+        // the node instead of starting a wire; group nodes still own the
+        // ports and record their bounds for hit-testing.
         let hierarchy_handle = |port: Option<PortId>, side: HandlePosition| match port {
             Some(port) => port_handle(port, side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
             None => dot(side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
         };
-        let handles = div()
-            .absolute()
-            .inset_0()
-            .child(hierarchy_handle(input_port, HandlePosition::Left))
-            .child(hierarchy_handle(output_port, HandlePosition::Right))
-            // Orange operations connector, above the hierarchy-side dot.
-            .children(operation_port.map(|port| {
-                port_handle(
-                    port,
-                    HandlePosition::Right,
-                    OPERATION_PORT_RATIO,
-                    rgb(0xE67E22),
-                    rgb(0xF5B041),
-                )
-            }));
+        let is_operation = matches!(&node.data, NodeData::Operation { .. });
+        let handles = if is_operation {
+            // Operation nodes carry a single connector: their input port,
+            // drawn orange at the middle of the left side where the incoming
+            // wire attaches. No white junction dots, no right-side connector.
+            div()
+                .absolute()
+                .inset_0()
+                .children(input_port.map(|port| {
+                    port_handle(port, HandlePosition::Left, 0.5, orange_dot.0, orange_dot.1)
+                }))
+        } else {
+            div()
+                .absolute()
+                .inset_0()
+                .child(hierarchy_handle(input_port, HandlePosition::Left))
+                .child(hierarchy_handle(output_port, HandlePosition::Right))
+                // Orange operations connector, above the hierarchy-side dot.
+                .children(operation_port.map(|port| {
+                    port_handle(
+                        port,
+                        HandlePosition::Right,
+                        OPERATION_PORT_RATIO,
+                        orange_dot.0,
+                        orange_dot.1,
+                    )
+                }))
+        };
         div()
             .h(px(ctx.item.screen_size.height))
             .w(px(ctx.item.screen_size.width))
