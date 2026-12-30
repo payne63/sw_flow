@@ -188,7 +188,7 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
                 CanvasPoint::new(600.0, 100.0),
                 NodeData::Operation {
                     label: "STEP".to_owned(),
-                    source_path: PathBuf::from("assembly.sldasm"),
+                    source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -277,7 +277,7 @@ fn workflow_nodes_have_left_input_and_right_output_ports() {
                 CanvasPoint::new(0.0, 0.0),
                 NodeData::Operation {
                     label: "STEP".to_owned(),
-                    source_path: PathBuf::from("assembly.sldasm"),
+                    source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
             ),
             workflow_ports(NodeId::new()),
@@ -926,20 +926,118 @@ fn bom_component_source_path_exposes_its_document_file() {
     // A wire dropped on empty canvas from this node must find the part file
     // to propose its operations, exactly like a SolidWorks input node.
     let part = component(Some("C:\\components\\bolt.SLDPRT"), false);
-    let source_path = part.source_path().expect("part document path");
-    assert_eq!(source_path, Path::new("C:\\components\\bolt.SLDPRT"));
     assert_eq!(
-        SolidWorksFileKind::from_path(source_path),
+        part.source_paths(),
+        vec![Path::new("C:\\components\\bolt.SLDPRT")]
+    );
+    assert_eq!(
+        SolidWorksFileKind::from_path(part.source_paths()[0]),
         Some(SolidWorksFileKind::Part)
     );
 
     let assembly = component(Some("C:\\components\\sub.SLDASM"), true);
     assert_eq!(
-        SolidWorksFileKind::from_path(assembly.source_path().expect("assembly document path")),
+        SolidWorksFileKind::from_path(assembly.source_paths()[0]),
         Some(SolidWorksFileKind::Assembly)
     );
 
     // A virtual component without any document file still has no source:
     // dropping a wire from it keeps doing nothing.
-    assert_eq!(component(None, false).source_path(), None);
+    assert!(component(None, false).source_paths().is_empty());
+}
+
+#[gpui_kit::test]
+fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let (first, second) = ui.update(|window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let (first, second) = store.update(cx, |store, _| {
+            let add = |store: &mut CanvasStore, x: f32, file: &str| {
+                store
+                    .add_node_with_ports(
+                        Node::new(
+                            "solidworks_input",
+                            CanvasPoint::new(x, 100.0),
+                            NodeData::input(PathBuf::from(file)),
+                        )
+                        .with_fixed_size(CanvasSize::new(
+                            SOLIDWORKS_NODE_WIDTH,
+                            SOLIDWORKS_NODE_HEIGHT,
+                        )),
+                        workflow_ports(NodeId::new()),
+                    )
+                    .unwrap()
+            };
+            (
+                add(store, 100.0, "a.SLDPRT"),
+                add(store, 400.0, "b.SLDPRT"),
+            )
+        });
+        editor.update(cx, |editor, cx| {
+            editor.group_nodes(&[first, second], window, cx)
+        });
+        (first, second)
+    });
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        // One new frame node holding both member file paths.
+        let group = graph
+            .nodes
+            .values()
+            .find(|node| matches!(&node.data, NodeData::Group { .. }))
+            .expect("group frame created");
+        match &group.data {
+            NodeData::Group { source_paths, .. } => assert_eq!(source_paths.len(), 2),
+            _ => unreachable!(),
+        }
+        // Both members link to the frame, which wraps their bounds.
+        assert_eq!(graph.nodes.get(&first).unwrap().container, Some(group.id));
+        assert_eq!(graph.nodes.get(&second).unwrap().container, Some(group.id));
+        assert!(group.pos.x < 100.0 && group.pos.y < 100.0);
+        // The frame carries the orange operations port like any node, so a
+        // grouped operation can be created from it.
+        assert!(graph
+            .ports
+            .values()
+            .any(|port| port.node == group.id && port.key == OPERATION_PORT_KEY));
+    });
+
+    // One undo step removes the frame and releases the members.
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        assert!(
+            !graph
+                .nodes
+                .values()
+                .any(|node| matches!(&node.data, NodeData::Group { .. })),
+            "undo removes the frame"
+        );
+        assert_eq!(graph.nodes.get(&first).unwrap().container, None);
+        assert_eq!(graph.nodes.get(&second).unwrap().container, None);
+    });
 }

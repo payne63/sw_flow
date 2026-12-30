@@ -30,6 +30,11 @@ struct CreateOperationNode {
 #[action(namespace = sw_flow, no_json, no_register)]
 struct Undo;
 
+/// Triggered by the "Ouvrir un document…" button of the top strip.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = sw_flow, no_json, no_register)]
+struct OpenDocument;
+
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
 struct Redo;
@@ -40,6 +45,7 @@ struct Redo;
 enum SelectionBarAction {
     Properties,
     ToggleFold,
+    Group,
     Delete,
 }
 
@@ -228,10 +234,24 @@ impl SwFlowEditor {
                     }
                 }
             }
-            let result = store.apply_changes(&[GraphChange::Delete {
+            let mut changes: Vec<GraphChange> = Vec::new();
+            // Deleting a group frame releases its members instead of deleting
+            // them: clear their container link in the same undoable batch.
+            for node in store.graph().nodes.values() {
+                if node.container.is_some_and(|container| lineage.contains(&container))
+                    && !lineage.contains(&node.id)
+                {
+                    changes.push(GraphChange::SetContainer {
+                        node: node.id,
+                        container: None,
+                    });
+                }
+            }
+            changes.push(GraphChange::Delete {
                 nodes: lineage,
                 edges: Vec::new(),
-            }]);
+            });
+            let result = store.apply_changes(&changes);
             cx.notify();
             cx.refresh_windows();
             result
@@ -243,6 +263,96 @@ impl SwFlowEditor {
         // keep bubbling up to the editor handlers.
         let focus = self.canvas.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+    }
+
+    /// Groups a multi-selection into an encompassing frame node. The frame
+    /// carries the orange operations port like any node, and its data holds
+    /// every member file path, so an operation created from it applies to the
+    /// whole group. Frame creation and membership links land in a single
+    /// transaction: one undo step ungroups everything.
+    pub(crate) fn group_nodes(&mut self, nodes: &[NodeId], window: &mut Window, cx: &mut Context<Self>) {
+        if nodes.len() < 2 {
+            return;
+        }
+        let (frame, source_paths) = {
+            let store = self.entity_graph_store.read(cx);
+            let graph = store.graph();
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut source_paths: Vec<PathBuf> = Vec::new();
+            for id in nodes {
+                let Some(node) = graph.nodes.get(id) else {
+                    continue;
+                };
+                if let Some(size) = node.sizing.explicit_size() {
+                    min_x = min_x.min(node.pos.x);
+                    min_y = min_y.min(node.pos.y);
+                    max_x = max_x.max(node.pos.x + size.width);
+                    max_y = max_y.max(node.pos.y + size.height);
+                }
+                source_paths.extend(
+                    node.data
+                        .source_paths()
+                        .into_iter()
+                        .map(Path::to_path_buf),
+                );
+            }
+            if !min_x.is_finite() || source_paths.is_empty() {
+                return;
+            }
+            // Padding around the members, plus extra room at the top for the
+            // frame title.
+            let padding = 24.0;
+            let title_room = 34.0;
+            let frame = CanvasRect::new(
+                CanvasPoint::new(min_x - padding, min_y - padding - title_room),
+                CanvasSize::new(
+                    (max_x - min_x) + 2.0 * padding,
+                    (max_y - min_y) + 2.0 * padding + title_room,
+                ),
+            );
+            (frame, source_paths)
+        };
+
+        let member_ids: Vec<NodeId> = nodes.to_vec();
+        let member_count = member_ids.len();
+        let result = self.entity_graph_store.update(cx, |store, cx| {
+            let result = store.transaction(|transaction| {
+                let group = transaction.add_node_with_ports(
+                    Node::container_frame(
+                        "group",
+                        frame,
+                        NodeData::Group {
+                            label: format!("Groupe ×{member_count}"),
+                            source_paths,
+                        },
+                    ),
+                    workflow_ports(NodeId::new()),
+                )?;
+                for id in &member_ids {
+                    transaction.set_container(*id, Some(group))?;
+                }
+                Ok(group)
+            });
+            cx.notify();
+            cx.refresh_windows();
+            result
+        });
+
+        match result {
+            Ok(group) => {
+                // Select the new frame so its own selection bar (and orange
+                // port) is immediately available.
+                self.canvas.update(cx, |canvas, cx| {
+                    canvas.select_node(Some(group), cx);
+                });
+                let focus = self.canvas.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            Err(error) => eprintln!("Impossible de grouper les nœuds: {}", error),
+        }
     }
 
     fn undo(&mut self, _action: &Undo, window: &mut Window, cx: &mut Context<Self>) {
@@ -292,21 +402,36 @@ impl SwFlowEditor {
         let Some(source_data) = source_data else {
             return;
         };
-        let Some(source_path) = source_data.source_path() else {
+        let source_paths = source_data.source_paths();
+        if source_paths.is_empty() {
             return;
-        };
-        let Some(file_kind) = SolidWorksFileKind::from_path(source_path) else {
+        }
+        // A grouped source offers the operations common to every member file,
+        // so the created operation applies to all of them. A single source
+        // keeps its file kind's full operation list.
+        let mut operations: Vec<OperationKind> = Vec::new();
+        for (index, path) in source_paths.iter().enumerate() {
+            let Some(file_kind) = SolidWorksFileKind::from_path(path) else {
+                return;
+            };
+            if index == 0 {
+                operations.extend(file_kind.operations().iter().copied());
+            } else {
+                operations.retain(|operation| file_kind.operations().contains(operation));
+            }
+        }
+        if operations.is_empty() {
             return;
-        };
+        }
 
         let mut menu = NativeMenu::new();
-        for operation in file_kind.operations() {
+        for operation in operations {
             menu = menu.menu(
                 format!("Vers {}", operation.label()),
                 Box::new(CreateOperationNode {
                     source: drop.from.node,
                     position: drop.canvas_pos,
-                    operation: *operation,
+                    operation,
                 }),
             );
         }
@@ -321,16 +446,23 @@ impl SwFlowEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let source_path = self
+        let source_paths: Vec<PathBuf> = self
             .entity_graph_store
             .read(cx)
             .graph()
             .nodes
             .get(&action.source)
-            .and_then(|node| node.data.source_path().map(Path::to_path_buf));
-        let Some(source_path) = source_path else {
+            .map(|node| {
+                node.data
+                    .source_paths()
+                    .into_iter()
+                    .map(Path::to_path_buf)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if source_paths.is_empty() {
             return;
-        };
+        }
 
         let label = action.operation.label().to_owned();
         let result = self.entity_graph_store.update(cx, |store, cx| {
@@ -340,7 +472,7 @@ impl SwFlowEditor {
                     action.position,
                     NodeData::Operation {
                         label: label.clone(),
-                        source_path,
+                        source_paths,
                     },
                 )
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
@@ -376,6 +508,37 @@ impl SwFlowEditor {
         if let Err(error) = result {
             eprintln!("Impossible de créer le nœud {}: {}", label, error);
         }
+    }
+
+    /// The "Ouvrir un document…" strip button: the platform file picker relays
+    /// the chosen paths asynchronously, then each file goes through the same
+    /// import path as a drag & drop.
+    fn open_document(&mut self, _: &OpenDocument, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Ouvrir un document SolidWorks".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| {
+                    for (index, path) in paths.into_iter().enumerate() {
+                        // Same cascade offset as a multi-file drop, so picked
+                        // files don't stack on the same spot.
+                        let position = CanvasPoint {
+                            x: 50.0 + index as f32 * 24.0,
+                            y: 50.0 + index as f32 * 24.0,
+                        };
+                        this.import_file(path, Some(position), cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn on_file_dropped(
@@ -542,7 +705,7 @@ fn selection_bar(
         graph.nodes.get(&nodes[0]).and_then(|node| match &node.data {
             NodeData::SolidWorksInput { properties, .. }
             | NodeData::BomComponent { properties, .. } => Some(properties.clone()),
-            NodeData::Operation { .. } => None,
+            NodeData::Operation { .. } | NodeData::Group { .. } => None,
         })
     } else {
         None
@@ -552,7 +715,7 @@ fn selection_bar(
             .nodes
             .values()
             .any(|node| node.branch_parent == Some(nodes[0]));
-    let items: [(&str, &str, bool, SelectionBarAction); 3] = [
+    let items: [(&str, &str, bool, SelectionBarAction); 4] = [
         (
             "properties",
             "Propriétés",
@@ -565,6 +728,10 @@ fn selection_bar(
             has_children,
             SelectionBarAction::ToggleFold,
         ),
+        // Grouping needs at least two nodes; the frame it creates carries the
+        // orange operations port, so a grouped operation applies to every
+        // member file.
+        ("group", "Grouper", nodes.len() >= 2, SelectionBarAction::Group),
         ("delete", "Supprimer", true, SelectionBarAction::Delete),
     ];
     // Dark palette, identical to the demo's.
@@ -617,6 +784,9 @@ fn selection_bar(
                                 this.toggle_branch_collapsed(*node, window, cx);
                             }
                         }
+                        SelectionBarAction::Group => {
+                            this.group_nodes(&nodes, window, cx);
+                        }
                         SelectionBarAction::Delete => {
                             this.delete_nodes(&nodes, window, cx);
                         }
@@ -628,15 +798,94 @@ fn selection_bar(
         }))
 }
 
+/// A button of the top strip, styled after the jellyflow study-canvas demo's
+/// `toolbar_btn` (examples/study-canvas/src/app/toolbar.rs): 26px tall,
+/// rounded, 11px medium ink, dark palette.
+fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(7.0))
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .active(|style| style.bg(rgba(0x94a4dc58)))
+        .rounded(px(6.0))
+        .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
+        .text_size(px(11.0))
+        .line_height(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(hsla(0.60, 0.10, 0.80, 1.0))
+        .cursor_pointer()
+        .child(label)
+}
+
 impl Render for SwFlowEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (can_undo, can_redo) = {
+            let store = self.entity_graph_store.read(cx);
+            (store.can_undo(), store.can_redo())
+        };
+        // Hairline separator between button groups, like the demo's strip.
+        let separator = || div().flex_none().w(px(1.0)).h(px(16.0)).bg(rgba(0x8692ae38));
         div()
             .size_full()
+            .flex()
+            .flex_col()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::open_document))
             .on_action(cx.listener(Self::create_operation_node))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_drop(cx.listener(Self::on_file_dropped))
-            .child(self.canvas.clone())
+            .child(
+                // The top strip, styled after the study-canvas demo's tool
+                // strip: 40px dark band, hairline bottom border, 26px buttons.
+                div()
+                    .flex_none()
+                    .h(px(40.0))
+                    .border_b_1()
+                    .border_color(rgba(0x8692ae38))
+                    .bg(rgb(0x14171d))
+                    .child(
+                        div()
+                            .id("tool-strip")
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .px(px(12.0))
+                            .overflow_x_scroll()
+                            .gap(px(6.0))
+                            .child(
+                                strip_button("open-document", "Ouvrir un document…").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_document(&OpenDocument, window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(separator())
+                            .child(
+                                strip_button("undo", "Annuler")
+                                    .opacity(if can_undo { 1.0 } else { 0.4 })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.undo(&Undo, window, cx);
+                                    })),
+                            )
+                            .child(
+                                strip_button("redo", "Rétablir")
+                                    .opacity(if can_redo { 1.0 } else { 0.4 })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.redo(&Redo, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .child(self.canvas.clone()),
+            )
     }
 }

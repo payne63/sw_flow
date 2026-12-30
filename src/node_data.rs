@@ -10,7 +10,9 @@ pub(crate) enum NodeData {
     },
     Operation {
         label: String,
-        source_path: PathBuf,
+        /// Files the operation applies to: one path for a single-source
+        /// operation, every member path for a grouped operation.
+        source_paths: Vec<PathBuf>,
     },
     BomComponent {
         name: String,
@@ -23,6 +25,13 @@ pub(crate) enum NodeData {
         /// its level of the tree (1 when nothing was merged).
         quantity: u32,
         properties: CustomProperties,
+    },
+    /// Encompassing frame created by grouping a multi-selection. Members are
+    /// linked through the node `container` field; the paths below are what a
+    /// grouped operation applies to.
+    Group {
+        label: String,
+        source_paths: Vec<PathBuf>,
     },
 }
 
@@ -46,7 +55,7 @@ impl NodeData {
                 .and_then(|name| name.to_str())
                 .unwrap_or("Fichier SolidWorks")
                 .to_owned(),
-            Self::Operation { label, .. } => label.clone(),
+            Self::Operation { label, .. } | Self::Group { label, .. } => label.clone(),
             Self::BomComponent { name, path, .. } => {
                 if name.is_empty() {
                     path.clone()
@@ -57,15 +66,20 @@ impl NodeData {
         }
     }
 
-    pub(crate) fn source_path(&self) -> Option<&Path> {
+    /// Every file this node stands for: one path for single-file nodes, all
+    /// member paths for a group. A wire dropped from the orange operations
+    /// port offers the operations common to all of them.
+    pub(crate) fn source_paths(&self) -> Vec<&Path> {
         match self {
-            Self::SolidWorksInput { path, .. }
-            | Self::Operation {
-                source_path: path, ..
-            } => Some(path),
+            Self::SolidWorksInput { path, .. } => vec![path.as_path()],
+            Self::Operation { source_paths, .. } | Self::Group { source_paths, .. } => {
+                source_paths.iter().map(PathBuf::as_path).collect()
+            }
             // The instance path is not a real file: only the document path
             // lets a wire dropped on empty canvas offer the file operations.
-            Self::BomComponent { file_path, .. } => file_path.as_deref().map(Path::new),
+            Self::BomComponent { file_path, .. } => {
+                file_path.as_deref().map(Path::new).into_iter().collect()
+            }
         }
     }
 
@@ -79,7 +93,7 @@ impl NodeData {
                 properties: current,
                 ..
             } => *current = properties,
-            Self::Operation { .. } => {}
+            Self::Operation { .. } | Self::Group { .. } => {}
         }
     }
 }

@@ -198,6 +198,27 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                         .child(node.data.display_name()),
                 )
                 .child(div().text_size(px(font(11.0))).child(kind)),
+            // Encompassing frame: a quiet backdrop behind its members (the
+            // node sits at z_index -1), titled with the grouped file count.
+            NodeData::Group { label, source_paths } => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p(px(scale(10.0)))
+                .rounded(px(scale(10.0)))
+                .bg(rgb(0x1B2836))
+                .border_1()
+                .border_color(rgb(0x3E5C76))
+                .text_color(rgb(0x9FB3C8))
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .font_semibold()
+                        .text_size(px(font(13.0)))
+                        .truncate()
+                        .child(format!("{label} · {} fichiers", source_paths.len())),
+                ),
         };
 
         let port_size = scale(10.0).max(6.0);
