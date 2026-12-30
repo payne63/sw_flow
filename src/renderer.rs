@@ -48,6 +48,7 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 path,
                 file_kind,
                 properties,
+                ..
             } => {
                 let (background, border) = file_kind.colors();
                 let title = part_number(properties, path);
@@ -92,6 +93,7 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                 suppressed,
                 hidden,
                 quantity,
+                sheet_metal,
                 ..
             } => {
                 let title = if name.is_empty() {
@@ -143,11 +145,14 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                             .items_center()
                             .justify_between()
                             .gap(px(scale(6.0)))
-                            .child(div().text_size(px(font(10.0))).child(if *is_assembly {
-                                "Sous-ensemble"
-                            } else {
-                                "Pièce"
-                            }))
+                            .child(
+                                div().text_size(px(font(10.0))).child(
+                                    NodeData::component_kind_label(
+                                        *is_assembly,
+                                        sheet_metal.is_sheet_metal,
+                                    ),
+                                ),
+                            )
                             .children((*quantity > 1).then(|| {
                                 div()
                                     .flex_shrink_0()
@@ -160,7 +165,13 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                                     .child(format!("×{quantity}"))
                             })),
                     )
-                    .child(if *suppressed || *hidden {
+                    // No empty placeholder div here: an empty text child still
+                    // occupies a full line box at the default (unscaled) font
+                    // size, which overflowed the fixed node height and made
+                    // the flex column compress the title and subtitle until
+                    // their text was clipped — worst on nodes carrying the
+                    // quantity badge, whose taller row adds to the overflow.
+                    .children((*suppressed || *hidden).then(|| {
                         div()
                             .text_size(px(font(10.0)))
                             .text_color(rgb(0xF2D38A))
@@ -169,9 +180,7 @@ pub(crate) fn create_node_renderer() -> NodeRenderer<CanvasStore> {
                             } else {
                                 "Composant masqué"
                             })
-                    } else {
-                        div().child("")
-                    })
+                    }))
             }
             NodeData::Operation { .. } => div()
                 .flex()

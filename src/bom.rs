@@ -154,6 +154,7 @@ fn component_to_node_data(
         hidden: component.hidden,
         quantity,
         properties: component.properties,
+        sheet_metal: component.sheet_metal,
     }
 }
 

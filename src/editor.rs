@@ -8,6 +8,7 @@ use crate::workflow::{
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
@@ -52,10 +53,76 @@ enum SelectionBarAction {
 pub(crate) struct SwFlowEditor {
     pub(crate) entity_graph_store: Entity<CanvasStore>,
     pub(crate) canvas: Entity<FlowCanvas<CanvasStore>>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search_hits: usize,
     focus_handle: FocusHandle,
 }
 
-fn custom_properties_content(properties: CustomProperties) -> Scrollable<Div> {
+/// One name/value row of the properties dialog.
+fn property_row(name: String, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .py_1()
+        .child(div().text_size(px(12.)).font_medium().child(name))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(0xB8C2CC))
+                .child(value),
+        )
+}
+
+/// French-style measure formatting: at most two decimals, trailing zeros
+/// trimmed, decimal comma ("2" for 2.0, "164,1" for 164.1).
+pub(crate) fn format_measure(value: f64) -> String {
+    format!("{value:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",")
+}
+
+/// "Tôlerie" block of the properties dialog: thickness, bend count and flat
+/// dimensions of a sheet-metal part, one row per known fact.
+fn sheet_metal_content(sheet_metal: &sw_file_direct_acces::SheetMetalInfo) -> Div {
+    let mut rows: Vec<Div> = Vec::new();
+    if let Some(thickness) = sheet_metal.thickness {
+        rows.push(property_row(
+            "Épaisseur".to_owned(),
+            format!("{} mm", format_measure(thickness)),
+        ));
+    }
+    if let Some(bends) = sheet_metal.bends {
+        rows.push(property_row("Plis".to_owned(), bends.to_string()));
+    }
+    if let Some(bounds) = sheet_metal.flat_bounds {
+        rows.push(property_row(
+            "Dimensions à plat".to_owned(),
+            format!(
+                "{} × {} mm",
+                format_measure(bounds.length),
+                format_measure(bounds.width)
+            ),
+        ));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().font_semibold().text_size(px(14.)).child("Tôlerie"))
+        .children(if rows.is_empty() {
+            vec![div()
+                .text_color(rgb(0xB8C2CC))
+                .child("Détails de tôlerie indisponibles")]
+        } else {
+            rows
+        })
+}
+
+fn node_properties_content(
+    properties: CustomProperties,
+    sheet_metal: sw_file_direct_acces::SheetMetalInfo,
+) -> Scrollable<Div> {
     div()
         .w(px(380.))
         .max_h(px(420.))
@@ -78,21 +145,20 @@ fn custom_properties_content(properties: CustomProperties) -> Scrollable<Div> {
                 properties
                     .iter()
                     .map(|(name, value)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .py_1()
-                            .child(div().text_size(px(12.)).font_medium().child(name.clone()))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xB8C2CC))
-                                    .child(value.clone().unwrap_or_else(|| "—".to_owned())),
-                            )
+                        property_row(
+                            name.clone(),
+                            value.clone().unwrap_or_else(|| "—".to_owned()),
+                        )
                     })
                     .collect::<Vec<_>>(),
             )
         })
+        // The Tôlerie block only appears on sheet-metal part nodes.
+        .children(
+            sheet_metal
+                .is_sheet_metal
+                .then(|| sheet_metal_content(&sheet_metal)),
+        )
 }
 
 impl SwFlowEditor {
@@ -181,9 +247,29 @@ impl SwFlowEditor {
         )
         .detach();
 
+        // The strip's search field, wired like the study-canvas demo's card
+        // search: every change re-filters the canvas through an emphasis mode.
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Rechercher un nœud…")
+                .context_menu(false)
+        });
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_search(cx);
+                }
+            },
+        )
+        .detach();
+
         Self {
             entity_graph_store: xgraph_store,
             canvas,
+            search_input,
+            search_hits: 0,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -206,13 +292,17 @@ impl SwFlowEditor {
     fn show_node_properties(
         &mut self,
         properties: CustomProperties,
+        sheet_metal: sw_file_direct_acces::SheetMetalInfo,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("Propriétés du nœud")
-                .child(DialogContent::new().child(custom_properties_content(properties.clone())))
+                .child(DialogContent::new().child(node_properties_content(
+                    properties.clone(),
+                    sheet_metal.clone(),
+                )))
                 .footer(
                     DialogFooter::new()
                         .child(DialogClose::new().trigger(|button: Button| button.label("Fermer"))),
@@ -510,6 +600,43 @@ impl SwFlowEditor {
         }
     }
 
+    /// "Ajuster la vue": frame the whole graph in the viewport with a smooth
+    /// camera transition, then hand keyboard focus back to the canvas.
+    fn fit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.fit_view(48.0, Some(ViewportTransition::SMOOTH), window, cx);
+        });
+        let focus = self.canvas.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
+    /// Recompute the search hits and project them onto the canvas as an
+    /// emphasis filter, like the study-canvas demo's card search: matching
+    /// nodes stay bright while the rest dim. An empty query clears the filter.
+    pub(crate) fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value();
+        let hits = search_nodes(self.entity_graph_store.read(cx).graph(), &query);
+        self.search_hits = hits.len();
+        let mode = if query.trim().is_empty() {
+            EmphasisMode::None
+        } else {
+            EmphasisMode::custom_nodes(hits.iter().copied())
+        };
+        self.canvas
+            .update(cx, |canvas, cx| canvas.set_emphasis_mode(mode, cx));
+        cx.notify();
+    }
+
+    /// The strip's "×" button: clear the query, drop the filter and hand
+    /// keyboard focus back to the canvas.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.refresh_search(cx);
+        let focus = self.canvas.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     /// The "Ouvrir un document…" strip button: the platform file picker relays
     /// the chosen paths asynchronously, then each file goes through the same
     /// import path as a drag & drop.
@@ -603,13 +730,12 @@ impl SwFlowEditor {
                 .spawn(async move {
                     match file_kind {
                         Some(SolidWorksFileKind::Assembly) => {
-                            let properties =
-                                sw_file_direct_acces::custom_properties_from_path(&extraction_path)
-                                    .unwrap_or_default();
+                            let info = sw_file_direct_acces::part_info_from_path(&extraction_path)
+                                .unwrap_or_default();
                             match sw_file_direct_acces::assembly_from_path(&extraction_path) {
                                 Ok(assembly) => {
                                     let properties = assembly.properties.clone();
-                                    Ok((properties, Some(assembly)))
+                                    Ok((properties, info.sheet_metal, Some(assembly)))
                                 }
                                 Err(error) => {
                                     eprintln!(
@@ -617,18 +743,18 @@ impl SwFlowEditor {
                                         extraction_path.display(),
                                         error
                                     );
-                                    Ok((properties, None))
+                                    Ok((info.custom_properties, info.sheet_metal, None))
                                 }
                             }
                         }
-                        _ => sw_file_direct_acces::custom_properties_from_path(&extraction_path)
-                            .map(|properties| (properties, None))
+                        _ => sw_file_direct_acces::part_info_from_path(&extraction_path)
+                            .map(|info| (info.custom_properties, info.sheet_metal, None))
                             .map_err(|error| error.to_string()),
                     }
                 })
                 .await;
 
-            let (properties, assembly) = match result {
+            let (properties, sheet_metal, assembly) = match result {
                 Ok(result) => result,
                 Err(error) => {
                     eprintln!(
@@ -636,7 +762,11 @@ impl SwFlowEditor {
                         loaded_path.display(),
                         error
                     );
-                    (CustomProperties::new(), None)
+                    (
+                        CustomProperties::new(),
+                        sw_file_direct_acces::SheetMetalInfo::default(),
+                        None,
+                    )
                 }
             };
 
@@ -645,6 +775,7 @@ impl SwFlowEditor {
                     let result = graph_store.update(cx, |store, cx| {
                         let result = store.update_node_data(node_id, |data| {
                             data.set_properties(properties);
+                            data.set_sheet_metal(sheet_metal);
                         });
                         if let Some(assembly) = assembly {
                             if let Err(error) = add_bom_nodes(
@@ -703,8 +834,16 @@ fn selection_bar(
     let single = nodes.len() == 1;
     let properties = if single {
         graph.nodes.get(&nodes[0]).and_then(|node| match &node.data {
-            NodeData::SolidWorksInput { properties, .. }
-            | NodeData::BomComponent { properties, .. } => Some(properties.clone()),
+            NodeData::SolidWorksInput {
+                properties,
+                sheet_metal,
+                ..
+            }
+            | NodeData::BomComponent {
+                properties,
+                sheet_metal,
+                ..
+            } => Some((properties.clone(), sheet_metal.clone())),
             NodeData::Operation { .. } | NodeData::Group { .. } => None,
         })
     } else {
@@ -775,8 +914,8 @@ fn selection_bar(
                 button.on_click(move |_, window, cx| {
                     let _ = host.update(cx, |this, cx| match action {
                         SelectionBarAction::Properties => {
-                            if let Some(properties) = properties.clone() {
-                                this.show_node_properties(properties, window, cx);
+                            if let Some((properties, sheet_metal)) = properties.clone() {
+                                this.show_node_properties(properties, sheet_metal, window, cx);
                             }
                         }
                         SelectionBarAction::ToggleFold => {
@@ -796,6 +935,52 @@ fn selection_bar(
                 button.opacity(0.4).cursor_default()
             }
         }))
+}
+
+/// Nodes matching every whitespace-separated term of the query, against the
+/// display name, the source file paths and the kind labels — the same
+/// all-terms-must-match rule as the study-canvas demo's `search_cards`.
+pub(crate) fn search_nodes(graph: &Graph<NodeData, (), ()>, query: &str) -> Vec<NodeId> {
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    graph
+        .nodes
+        .values()
+        .filter(|node| {
+            let mut fields = vec![
+                node.data.display_name().to_lowercase(),
+                node.kind.to_lowercase(),
+            ];
+            fields.extend(
+                node.data
+                    .source_paths()
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_lowercase()),
+            );
+            if let NodeData::BomComponent { is_assembly, .. } = &node.data {
+                let label = NodeData::component_kind_label(
+                    *is_assembly,
+                    node.data.is_sheet_metal(),
+                );
+                fields.push(label.to_lowercase());
+                // Accent-free twin so an unaccented query still matches.
+                if label == "Tôle" {
+                    fields.push("tole".to_owned());
+                }
+            }
+            terms
+                .iter()
+                .all(|term| fields.iter().any(|field| field.contains(term.as_str())))
+        })
+        .map(|node| node.id)
+        .collect()
 }
 
 /// A button of the top strip, styled after the jellyflow study-canvas demo's
@@ -826,6 +1011,23 @@ impl Render for SwFlowEditor {
             let store = self.entity_graph_store.read(cx);
             (store.can_undo(), store.can_redo())
         };
+        let query = self.search_input.read(cx).value();
+        let search_label = if query.trim().is_empty() {
+            String::new()
+        } else if self.search_hits == 0 {
+            "Aucun résultat".to_owned()
+        } else {
+            format!(
+                "{} résultat{}",
+                self.search_hits,
+                if self.search_hits > 1 { "s" } else { "" }
+            )
+        };
+        let clear_search = (!query.trim().is_empty()).then(|| {
+            strip_button("clear-search", "×").on_click(cx.listener(|this, _, window, cx| {
+                this.clear_search(window, cx);
+            }))
+        });
         // Hairline separator between button groups, like the demo's strip.
         let separator = || div().flex_none().w(px(1.0)).h(px(16.0)).bg(rgba(0x8692ae38));
         div()
@@ -877,6 +1079,44 @@ impl Render for SwFlowEditor {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.redo(&Redo, window, cx);
                                     })),
+                            )
+                            .child(separator())
+                            .child(
+                                strip_button("fit-view", "Ajuster la vue").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.fit_view(window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(separator())
+                            // Spacer pushing the search field to the right end
+                            // of the strip.
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(200.0))
+                                            .h(px(26.0))
+                                            .px(px(7.0))
+                                            .rounded(px(5.0))
+                                            .bg(hsla(0.62, 0.18, 0.22, 1.0))
+                                            .line_height(px(16.0))
+                                            .child(Input::new(&self.search_input)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .text_color(hsla(0.60, 0.10, 0.80, 1.0))
+                                            .child(search_label),
+                                    )
+                                    .children(clear_search),
                             ),
                     ),
             )

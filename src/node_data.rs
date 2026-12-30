@@ -1,5 +1,6 @@
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
+use sw_file_direct_acces::SheetMetalInfo;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NodeData {
@@ -7,6 +8,8 @@ pub(crate) enum NodeData {
         path: PathBuf,
         file_kind: SolidWorksFileKind,
         properties: CustomProperties,
+        /// Sheet-metal facts, filled in once the file has been read.
+        sheet_metal: SheetMetalInfo,
     },
     Operation {
         label: String,
@@ -25,6 +28,9 @@ pub(crate) enum NodeData {
         /// its level of the tree (1 when nothing was merged).
         quantity: u32,
         properties: CustomProperties,
+        /// Sheet-metal facts of the component document, loaded with its
+        /// custom properties during the assembly walk.
+        sheet_metal: SheetMetalInfo,
     },
     /// Encompassing frame created by grouping a multi-selection. Members are
     /// linked through the node `container` field; the paths below are what a
@@ -45,6 +51,7 @@ impl NodeData {
             path,
             file_kind,
             properties: CustomProperties::new(),
+            sheet_metal: SheetMetalInfo::default(),
         }
     }
 
@@ -94,6 +101,42 @@ impl NodeData {
                 ..
             } => *current = properties,
             Self::Operation { .. } | Self::Group { .. } => {}
+        }
+    }
+
+    pub(crate) fn set_sheet_metal(&mut self, sheet_metal: SheetMetalInfo) {
+        match self {
+            Self::SolidWorksInput {
+                sheet_metal: current,
+                ..
+            }
+            | Self::BomComponent {
+                sheet_metal: current,
+                ..
+            } => *current = sheet_metal,
+            Self::Operation { .. } | Self::Group { .. } => {}
+        }
+    }
+
+    /// True when the node stands for a sheet-metal part.
+    pub(crate) fn is_sheet_metal(&self) -> bool {
+        match self {
+            Self::SolidWorksInput { sheet_metal, .. } | Self::BomComponent { sheet_metal, .. } => {
+                sheet_metal.is_sheet_metal
+            }
+            Self::Operation { .. } | Self::Group { .. } => false,
+        }
+    }
+
+    /// Bottom-left card label of a BOM component node: sub-assemblies are
+    /// "Sous-ensemble", sheet-metal parts "Tôle", other parts "Pièce".
+    pub(crate) fn component_kind_label(is_assembly: bool, is_sheet_metal: bool) -> &'static str {
+        if is_assembly {
+            "Sous-ensemble"
+        } else if is_sheet_metal {
+            "Tôle"
+        } else {
+            "Pièce"
         }
     }
 }

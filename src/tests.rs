@@ -1,15 +1,15 @@
 use crate::bom::add_bom_nodes;
-use crate::editor::SwFlowEditor;
+use crate::editor::{SwFlowEditor, format_measure, search_nodes};
 use crate::node_data::{CustomProperties, NodeData, SolidWorksFileKind};
 use crate::renderer::{canvas_appearance, create_node_renderer};
 use crate::workflow::{
-    branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
+    branch_lineage, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore,
+    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
-    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, Graph, GraphChange,
+    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeRoute, EmphasisMode, Graph, GraphChange,
     GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
 };
 use std::cell::RefCell;
@@ -31,6 +31,7 @@ fn component(
         suppressed: false,
         hidden: false,
         properties: CustomProperties::new(),
+        sheet_metal: Default::default(),
         transform: None,
         children,
     }
@@ -59,6 +60,7 @@ fn instance(
         suppressed: false,
         hidden: false,
         properties: CustomProperties::new(),
+        sheet_metal: Default::default(),
         transform: None,
         children,
     }
@@ -921,6 +923,7 @@ fn bom_component_source_path_exposes_its_document_file() {
         hidden: false,
         quantity: 1,
         properties: CustomProperties::new(),
+        sheet_metal: Default::default(),
     };
 
     // A wire dropped on empty canvas from this node must find the part file
@@ -1040,4 +1043,308 @@ fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
         assert_eq!(graph.nodes.get(&first).unwrap().container, None);
         assert_eq!(graph.nodes.get(&second).unwrap().container, None);
     });
+}
+
+/// Regression test: the quantity badge must not push the node content into
+/// overflow. An empty placeholder div below the row used to occupy a full
+/// line box at the default (unscaled) font size, overflowing the fixed node
+/// height so the flex column compressed the title and subtitle until their
+/// text was clipped — worst on badged nodes, whose taller row adds to the
+/// overflow. The badge row must sit at its natural position (~60px below the
+/// node top at zoom 1), not at ~45px where the overflow used to push it.
+#[gpui_kit::test]
+fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    store
+        .add_node_with_ports(
+            Node::new(
+                "bom",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::BomComponent {
+                    name: "Débit1".to_owned(),
+                    path: "débit1@Root".to_owned(),
+                    file_path: Some(r"G:\SW\Débit1.SLDPRT".to_owned()),
+                    is_assembly: false,
+                    suppressed: false,
+                    hidden: false,
+                    quantity: 2,
+                    properties: CustomProperties::new(),
+                    sheet_metal: Default::default(),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new(
+                "badge-layout",
+                store.clone(),
+                create_node_renderer(),
+                cx,
+            )
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let badge_top = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .into_iter()
+            .filter_map(|quad| {
+                let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                // The quantity badge: small rounded quad in the right half of
+                // the node (the port dots are 10px, the badge is ~20x24).
+                (bounds.size.width > 15.0
+                    && bounds.size.width < 40.0
+                    && bounds.size.height > 15.0
+                    && bounds.size.height < 40.0
+                    && bounds.origin.x > 200.0)
+                    .then(|| bounds.origin.y)
+            })
+            .min_by(f32::total_cmp)
+            .expect("badge quad painted")
+    });
+    // The node top sits at y=100 (canvas point 100,100 at zoom 1).
+    let below_node_top = badge_top - 100.0;
+    assert!(
+        below_node_top > 55.0,
+        "badge row sits {below_node_top:.1}px below the node top: the node text is compressed"
+    );
+}
+
+#[test]
+fn search_nodes_matches_names_paths_and_kind_labels() {
+    let mut store = CanvasStore::new(Graph::new());
+    let bom = |name: &str, file: &str, is_assembly: bool| {
+        NodeData::BomComponent {
+            name: name.to_owned(),
+            path: format!("{name}@Root"),
+            file_path: Some(file.to_owned()),
+            is_assembly,
+            suppressed: false,
+            hidden: false,
+            quantity: 1,
+            properties: CustomProperties::new(),
+            sheet_metal: Default::default(),
+        }
+    };
+    let part = store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            bom("Débit1", r"G:\SW\Débit1.SLDPRT", false),
+        ))
+        .unwrap();
+    let assembly = store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            bom("Assemblage tôle", r"G:\SW\Assemblage tôle.SLDASM", true),
+        ))
+        .unwrap();
+    let graph = store.graph();
+
+    // Display name, case-insensitive.
+    assert_eq!(search_nodes(graph, "DÉBIT"), vec![part]);
+    // Source file path.
+    assert_eq!(search_nodes(graph, "sldasm"), vec![assembly]);
+    // French kind labels, like the card renderer shows.
+    assert_eq!(search_nodes(graph, "pièce"), vec![part]);
+    assert_eq!(search_nodes(graph, "sous-ensemble"), vec![assembly]);
+    // Every term must match, across fields.
+    assert_eq!(search_nodes(graph, "assemblage sldasm"), vec![assembly]);
+    assert!(search_nodes(graph, "débit sldasm").is_empty());
+    // No match and blank queries yield no hits.
+    assert!(search_nodes(graph, "inexistant").is_empty());
+    assert!(search_nodes(graph, "   ").is_empty());
+}
+
+/// End-to-end: typing in the strip's search field projects the hits onto the
+/// canvas as an emphasis filter, and clearing the query drops it.
+#[gpui_kit::test]
+fn search_input_filters_canvas_through_emphasis_mode(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let assembly = ui.update(|window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let bom = |name: &str, file: &str, is_assembly: bool| NodeData::BomComponent {
+            name: name.to_owned(),
+            path: format!("{name}@Root"),
+            file_path: Some(file.to_owned()),
+            is_assembly,
+            suppressed: false,
+            hidden: false,
+            quantity: 1,
+            properties: CustomProperties::new(),
+            sheet_metal: Default::default(),
+        };
+        let assembly = store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "bom_component",
+                    CanvasPoint::new(0.0, 0.0),
+                    bom("Assemblage tôle", r"G:\SW\Assemblage tôle.SLDASM", true),
+                ))
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "bom_component",
+                    CanvasPoint::new(0.0, 200.0),
+                    bom("Débit1", r"G:\SW\Débit1.SLDPRT", false),
+                ))
+                .unwrap()
+        });
+        let input = editor.read(cx).search_input.clone();
+        input.update(cx, |input, cx| input.set_value("sldasm", window, cx));
+        // `set_value` emits no Change event, so refresh explicitly, like the
+        // strip's clear button does.
+        editor.update(cx, |editor, cx| editor.refresh_search(cx));
+        assembly
+    });
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let mode = editor.read(cx).canvas.read(cx).emphasis_mode();
+        match mode {
+            EmphasisMode::Custom { nodes, .. } => {
+                assert_eq!(nodes.len(), 1);
+                assert!(nodes.contains(&assembly));
+            }
+            other => panic!("expected custom emphasis, got {other:?}"),
+        }
+        assert_eq!(editor.read(cx).search_hits, 1);
+    });
+
+    // Clearing the query drops the filter.
+    ui.update(|window, cx| {
+        let input = editor.read(cx).search_input.clone();
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+        editor.update(cx, |editor, cx| editor.refresh_search(cx));
+    });
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert!(matches!(
+            editor.read(cx).canvas.read(cx).emphasis_mode(),
+            EmphasisMode::None
+        ));
+    });
+}
+
+/// The strip's "Ajuster la vue" button path: fit_view must zoom out to frame
+/// nodes that start far outside the viewport.
+#[gpui_kit::test]
+fn fit_view_frames_distant_nodes(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    for (x, y) in [(0.0, 0.0), (4000.0, 3000.0)] {
+        store
+            .add_node_with_ports(
+                Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(x, y),
+                    NodeData::input(PathBuf::from("a.SLDPRT")),
+                )
+                .with_fixed_size(CanvasSize::new(
+                    SOLIDWORKS_NODE_WIDTH,
+                    SOLIDWORKS_NODE_HEIGHT,
+                )),
+                workflow_ports(NodeId::new()),
+            )
+            .unwrap();
+    }
+    let store = cx.new(|_| store);
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("fit-test", store.clone(), create_node_renderer(), cx)
+        },
+    );
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let zoom_before = ui.read(|cx| canvas.read(cx).viewport().zoom);
+    ui.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| canvas.fit_view(48.0, None, window, cx));
+    });
+    ui.refresh().unwrap();
+    let zoom_after = ui.read(|cx| canvas.read(cx).viewport().zoom);
+    assert!(
+        zoom_after < zoom_before && zoom_after > 0.0,
+        "fit_view should zoom out to frame the distant nodes (before={zoom_before}, after={zoom_after})"
+    );
+}
+
+#[test]
+fn component_kind_label_distinguishes_tole_from_plain_parts() {
+    assert_eq!(
+        NodeData::component_kind_label(true, false),
+        "Sous-ensemble"
+    );
+    // An assembly is never a "Tôle", even if its facts say otherwise.
+    assert_eq!(NodeData::component_kind_label(true, true), "Sous-ensemble");
+    assert_eq!(NodeData::component_kind_label(false, true), "Tôle");
+    assert_eq!(NodeData::component_kind_label(false, false), "Pièce");
+}
+
+#[test]
+fn format_measure_uses_french_decimals_and_trims_zeros() {
+    assert_eq!(format_measure(2.0), "2");
+    assert_eq!(format_measure(164.1), "164,1");
+    assert_eq!(format_measure(129.0), "129");
+    assert_eq!(format_measure(0.5), "0,5");
+    assert_eq!(format_measure(2.25), "2,25");
+}
+
+#[test]
+fn search_nodes_matches_tole_label_with_and_without_accent() {
+    let mut store = CanvasStore::new(Graph::new());
+    let support = store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::BomComponent {
+                name: "Support".to_owned(),
+                path: "support@Root".to_owned(),
+                file_path: Some(r"C:\components\support.SLDPRT".to_owned()),
+                is_assembly: false,
+                suppressed: false,
+                hidden: false,
+                quantity: 1,
+                properties: CustomProperties::new(),
+                sheet_metal: sw_file_direct_acces::SheetMetalInfo {
+                    is_sheet_metal: true,
+                    thickness: Some(2.0),
+                    bends: Some(1),
+                    flat_bounds: None,
+                },
+            },
+        ))
+        .unwrap();
+    let graph = store.graph();
+
+    // The card label "Tôle" is searchable, accented or not.
+    assert_eq!(search_nodes(graph, "tôle"), vec![support]);
+    assert_eq!(search_nodes(graph, "tole"), vec![support]);
+    // A sheet-metal part is no longer labeled "Pièce".
+    assert!(search_nodes(graph, "pièce").is_empty());
 }
