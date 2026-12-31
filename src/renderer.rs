@@ -46,6 +46,10 @@ pub(crate) fn canvas_appearance() -> CanvasAppearance {
     // Parent-child hierarchy links wear the assembly node's accent green.
     let mut theme = CanvasTheme::dark();
     theme.edge_structural = SolidWorksFileKind::Assembly.colors().1.into();
+    // Dot grid clearly visible on the dark canvas, like the jellyflow demo:
+    // the dark theme defaults are too close to the background to be seen.
+    theme.grid = hsla(0.61, 0.16, 0.42, 0.6);
+    theme.grid_major = hsla(0.61, 0.18, 0.58, 0.7);
     CanvasAppearance::default()
         .with_theme(theme)
         .with_edge_stroke_width(WIRE_STROKE_WIDTH)
