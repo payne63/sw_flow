@@ -12,7 +12,7 @@ use crate::workflow::{
     branch_lineage, ensure_orange_operation_ports, file_node_ports, is_operation_port_key,
     operation_node_ports, sheet_metal_paths_under, workflow_ports, BOM_HORIZONTAL_GAP,
     BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
-    OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -41,6 +41,9 @@ pub(crate) const SOLIDWORKS_DOCUMENT_EXTENSIONS: &[&str] = &["sldprt", "sldasm",
 #[action(namespace = sw_flow, no_json, no_register)]
 struct CreateOperationNode {
     source: NodeId,
+    /// Operations port the wire was dragged from (purple or orange): the
+    /// created wire anchors at this exact port, not at a looked-up one.
+    source_port: PortId,
     position: CanvasPoint,
     operation: OperationKind,
     /// Menu label of the operation, which varies with the source (a lone tôle
@@ -600,19 +603,23 @@ impl SwFlowEditor {
 
         // Only the operations ports (purple and orange) open the operation
         // menu: a wire dragged from the hierarchy-side `out` dot or anywhere
-        // else keeps doing nothing, so the connectors stay independent.
-        let from_operation_port = {
+        // else keeps doing nothing, so the connectors stay independent. The
+        // created wire keeps anchoring at the port the drag started from.
+        let from_port = {
             let store = self.entity_graph_store.read(cx);
             match drop.from.anchor {
-                EdgeAnchor::Port(port_id) => store.graph().ports.values().any(|port| {
-                    port.id == port_id && is_operation_port_key(&port.key)
-                }),
-                _ => false,
+                EdgeAnchor::Port(port_id) => store
+                    .graph()
+                    .ports
+                    .values()
+                    .find(|port| port.id == port_id && is_operation_port_key(&port.key))
+                    .map(|port| port.id),
+                _ => None,
             }
         };
-        if !from_operation_port {
+        let Some(from_port) = from_port else {
             return;
-        }
+        };
 
         let source_data = self
             .entity_graph_store
@@ -702,6 +709,7 @@ impl SwFlowEditor {
                 label.to_owned(),
                 Box::new(CreateOperationNode {
                     source: drop.from.node,
+                    source_port: from_port,
                     position: drop.canvas_pos,
                     operation,
                     label,
@@ -751,15 +759,9 @@ impl SwFlowEditor {
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
                 let target =
                     transaction.add_node_with_ports(node, operation_node_ports(NodeId::new()))?;
-                // The wire starts at the purple operations port, not at the
-                // hierarchy-side `out` dot.
-                let source_port = transaction
-                    .graph()
-                    .ports
-                    .values()
-                    .find(|port| port.node == action.source && port.key == OPERATION_PORT_KEY)
-                    .map(|port| port.id)
-                    .ok_or(StoreError::MissingNode(action.source))?;
+                // The wire starts at the operations port the drag came from
+                // (purple or orange), not at the hierarchy-side `out` dot.
+                let source_port = action.source_port;
                 let target_port = transaction
                     .graph()
                     .ports
