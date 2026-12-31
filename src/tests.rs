@@ -1142,6 +1142,12 @@ fn document_picker_filter_matches_supported_solidworks_files() {
 }
 
 #[test]
+fn drawing_nodes_use_the_requested_yellow_background() {
+    let (background, _) = SolidWorksFileKind::Drawing.colors();
+    assert_eq!(background, gpui_kit::rgb(0x702E4A));
+}
+
+#[test]
 fn bom_component_source_path_exposes_its_document_file() {
     let component = |file_path: Option<&str>, is_assembly: bool| NodeData::BomComponent {
         name: "Bolt".to_owned(),

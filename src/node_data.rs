@@ -281,7 +281,7 @@ impl SolidWorksFileKind {
         match self {
             Self::Part => (rgb(0x315F87), rgb(0x6FA8DC)),
             Self::Assembly => (rgb(0x28634D), rgb(0x57B894)),
-            Self::Drawing => (rgb(0x5D5A78), rgb(0x9189B5)),
+            Self::Drawing => (rgb(0x702E4A), rgb(0x9189B5)),
         }
     }
 
