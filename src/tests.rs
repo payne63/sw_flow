@@ -3,9 +3,14 @@ use crate::editor::{
     SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, search_nodes, show_message_dialog,
 };
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
-use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
+use crate::node_data::{
+    CustomProperties, NodeData, OperationKind, SolidWorksFileKind, operation_colors,
+};
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
-use crate::renderer::{canvas_appearance, create_node_renderer, node_is_operation};
+use crate::renderer::{
+    canvas_appearance, create_node_renderer, create_node_renderer_with_derived_branches, edge_style,
+    node_is_operation,
+};
 use crate::workflow::{
     branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
     BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
@@ -14,10 +19,12 @@ use crate::workflow::{
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
-    BranchConnectorStyle, CanvasPoint, CanvasSize, Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph,
-    GraphChange, GraphSource as _, HandlePosition, Node, NodeId, PortDirection, ViewRect,
+    BranchConnectorStyle, BranchLayoutMode, CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeKind,
+    EdgeRoute, EmphasisMode, Graph, GraphChange, GraphSource as _, HandlePosition, Node, NodeId,
+    PortDirection, StructuralConnectorMode, ViewRect,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -69,6 +76,63 @@ fn instance(
         transform: None,
         children,
     }
+}
+
+/// Bounds in window-independent pixels for assertions on painted primitives.
+fn painted_quad_bounds(quad: &gpui::Quad, scale: f32) -> gpui::Bounds<f32> {
+    quad.bounds.map(|value| value.as_f32() / scale)
+}
+
+fn bounds_center(bounds: &gpui::Bounds<f32>) -> (f32, f32) {
+    (
+        bounds.origin.x + bounds.size.width / 2.0,
+        bounds.origin.y + bounds.size.height / 2.0,
+    )
+}
+
+fn painted_path_colors(
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Vec<(gpui::Bounds<f32>, Option<gpui::Hsla>)> {
+    window.draw(cx).clear(cx);
+    let scale = window.scale_factor();
+    let scene = window.rendered_scene();
+    let mut paints = Vec::new();
+    let mut curves = Vec::new();
+    let mut tiles = Vec::new();
+    for path in &scene.paths {
+        path.append_to(&mut paints, &mut curves, &mut tiles);
+    }
+    paints
+        .into_iter()
+        .map(|paint| {
+            (
+                paint.bounds.map(|value| value.as_f32() / scale),
+                paint.color.as_solid(),
+            )
+        })
+        .collect()
+}
+
+fn has_horizontal_stub(
+    paints: &[(gpui::Bounds<f32>, Option<gpui::Hsla>)],
+    color: gpui::Hsla,
+    min_x: f32,
+    max_x: f32,
+    y: f32,
+    max_height: f32,
+) -> bool {
+    paints.iter().any(|(bounds, candidate_color)| {
+        let right = bounds.origin.x + bounds.size.width;
+        let center_y = bounds.origin.y + bounds.size.height / 2.0;
+        *candidate_color == Some(color)
+            && (bounds.origin.x - min_x).abs() < 2.0
+            && (right - max_x).abs() < 2.0
+            && (center_y - y).abs() < 1.0
+            && bounds.size.width >= 6.0
+            && bounds.size.width <= 16.0
+            && bounds.size.height < max_height
+    })
 }
 
 #[gpui_kit::test]
@@ -304,7 +368,7 @@ fn operation_nodes_have_a_single_left_input_port() {
         )
         .unwrap();
     let ports: Vec<_> = store.graph().node_ports(node).collect();
-    // A single connector: the input port on the left, drawn orange, where
+    // A single connector: the input port on the left, drawn purple, where
     // the incoming wire attaches. No white junction ports, no right side.
     assert_eq!(ports.len(), 1);
     assert!(ports.iter().any(|port| {
@@ -316,8 +380,8 @@ fn operation_nodes_have_a_single_left_input_port() {
     assert_eq!(OPERATION_NODE_WIDTH, BOM_NODE_WIDTH);
 }
 
-#[test]
-fn dotted_wire_style_targets_operation_nodes_only() {
+#[gpui_kit::test]
+fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppContext) {
     let mut store = CanvasStore::new(Graph::new());
     let operation = store
         .add_node(Node::new(
@@ -336,10 +400,38 @@ fn dotted_wire_style_targets_operation_nodes_only() {
             NodeData::input(PathBuf::from("assembly.sldasm")),
         ))
         .unwrap();
-    // Only the wires whose target is an operation node switch to the
-    // dotted style; every other wire keeps the default solid stroke.
     assert!(node_is_operation(&store, operation));
     assert!(!node_is_operation(&store, part));
+    let store = cx.new(|_| store);
+
+    cx.update(|cx| {
+        let target = |source, target| jellyflow::EdgeStyleTarget::Edge {
+            view_edge: jellyflow::ViewEdgeId::Authored(jellyflow::EdgeId::from_u64(1)),
+            source,
+            target,
+            effective_source: source,
+            effective_target: target,
+            branch_depth: 0,
+            root_branch: None,
+            kind: EdgeKind::Flow,
+            selected: false,
+            hovered: false,
+            proxied: false,
+            marked_for_cut: false,
+            splice_target: false,
+            emphasis: jellyflow::NodeEmphasis::Normal,
+        };
+        let operation_style = edge_style(&store, &target(part, operation), cx);
+        assert_eq!(
+            operation_style.color,
+            Some(gpui_kit::rgb(0xE67E22).into())
+        );
+        assert_eq!(operation_style.dash, Some(Some((10.0, 5.0))));
+        assert_eq!(operation_style.cap, Some(jellyflow::StrokeCap::Round));
+
+        let default_style = edge_style(&store, &target(operation, part), cx);
+        assert_eq!(default_style, jellyflow_gpui_kit::EdgeStyle::new());
+    });
 }
 
 #[gpui_kit::test]
@@ -417,7 +509,9 @@ fn running_operation_shows_its_stage_on_the_node_card(cx: &mut gpui_kit::TestApp
 }
 
 #[gpui_kit::test]
-fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestAppContext) {
+fn operation_node_visuals_cover_card_ports_hover_selection_and_shadow(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     cx.update(gpui_kit::init);
     let mut store = CanvasStore::new(Graph::new());
     let operation = store
@@ -451,7 +545,9 @@ fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestA
             jellyflow_gpui_kit::FlowCanvas::new("op-dot-test", store.clone(), renderer, cx)
         },
     );
-    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    let window_handle = window.into();
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
     ui.refresh().unwrap();
     let rect = *node_rect.borrow();
     let dots = ui.update(|window, cx| {
@@ -462,8 +558,8 @@ fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestA
             .into_iter()
             .filter_map(|quad| {
                 let bounds = quad.bounds.map(|value| value.as_f32() / scale);
-                // Port dots are 10px squares; the Process button (~50x20)
-                // and the card itself are far outside this range.
+                // Visible port dots are 12px squares (with fixed 14px hit
+                // boxes); the Process button and card are far outside this range.
                 (bounds.size.width >= 6.0
                     && bounds.size.width <= 16.0
                     && bounds.size.height >= 6.0
@@ -472,7 +568,9 @@ fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestA
             })
             .collect::<Vec<_>>()
     });
-    let dot_size = 10.0_f32;
+    let dot_size = 12.0_f32;
+    let port_center_inset = 12.0_f32;
+    let port_ratio_track = 10.0_f32;
     let centers: Vec<(f32, f32)> = dots
         .iter()
         .map(|bounds| {
@@ -487,23 +585,255 @@ fn operation_node_paints_a_single_orange_left_connector(cx: &mut gpui_kit::TestA
             .iter()
             .any(|center| (center.0 - target.0).abs() < 3.0 && (center.1 - target.1).abs() < 3.0)
     };
-    // Single connector: middle of the left side, drawn orange.
+    // Single connector: middle of the left side, drawn purple.
     let left_middle = (
-        rect.origin.x + dot_size / 2.0,
-        rect.origin.y + (rect.size.height - dot_size) * 0.5 + dot_size / 2.0,
+        rect.origin.x + port_center_inset,
+        rect.origin.y + (rect.size.height - port_ratio_track) * 0.5 + port_ratio_track / 2.0,
     );
     assert!(
         near(left_middle),
         "no connector dot at middle-left {left_middle:?}: {centers:?}"
     );
+    let resting_dot = dots
+        .iter()
+        .find(|bounds| {
+            let center = bounds_center(bounds);
+            (center.0 - left_middle.0).abs() < 3.0
+                && (center.1 - left_middle.1).abs() < 3.0
+        })
+        .expect("resting connector dot painted");
+    assert!((resting_dot.size.width - dot_size).abs() < 0.1);
+    assert!((resting_dot.size.height - dot_size).abs() < 0.1);
+    let dot_background = ui
+        .update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window.painted_quads().into_iter().find_map(|quad| {
+                let bounds = quad.bounds.map(|value| value.as_f32() / scale);
+                let center = (
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
+                );
+                (bounds.size.width >= 6.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 6.0
+                    && bounds.size.height <= 16.0
+                    && (center.0 - left_middle.0).abs() < 3.0
+                    && (center.1 - left_middle.1).abs() < 3.0)
+                    .then(|| quad.background.as_solid())
+            })
+        })
+        .expect("purple connector quad painted");
+    assert_eq!(dot_background, Some(gpui_kit::rgb(0xB07AFF).into()));
+    let (card_painted, header_painted, process_background) = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        let bounds_of = |quad: &gpui::Quad| quad.bounds.map(|value| value.as_f32() / scale);
+        let card_painted = quads.iter().any(|quad| {
+            let bounds = bounds_of(quad);
+            (bounds.origin.x - rect.origin.x).abs() < 0.01
+                && (bounds.origin.y - rect.origin.y).abs() < 0.01
+                && (bounds.size.width - rect.size.width).abs() < 0.01
+                && (bounds.size.height - rect.size.height).abs() < 0.01
+                && quad.background.as_solid() == Some(gpui_kit::rgb(0x1A1E27).into())
+        });
+        let header_painted = quads.iter().any(|quad| {
+            let bounds = bounds_of(quad);
+            // The 6 px frame padding starts inside the card's 1 px border.
+            (bounds.origin.x - rect.origin.x - 7.0).abs() < 1.0
+                && (bounds.origin.y - rect.origin.y - 7.0).abs() < 1.0
+                && (bounds.size.width - rect.size.width + 14.0).abs() < 1.0
+                && bounds.size.height > 10.0
+                && bounds.size.height < 30.0
+                && quad.background.as_solid() == Some(gpui_kit::rgb(0x58347E).into())
+        });
+        let process_background = quads
+            .iter()
+            .find(|quad| {
+                let bounds = bounds_of(quad);
+                bounds.size.width > 40.0
+                    && bounds.size.width < 80.0
+                    && bounds.size.height > 15.0
+                    && bounds.size.height < 25.0
+                    && bounds.origin.x >= rect.origin.x
+                    && bounds.origin.y >= rect.origin.y
+                    && bounds.origin.x + bounds.size.width <= rect.origin.x + rect.size.width + 1.0
+                    && bounds.origin.y + bounds.size.height
+                        <= rect.origin.y + rect.size.height + 1.0
+            })
+            .and_then(|quad| quad.background.as_solid());
+        (card_painted, header_painted, process_background)
+    });
+    assert!(card_painted, "dark operation card painted");
+    assert!(header_painted, "purple operation header painted");
+    assert_eq!(process_background, Some(gpui_kit::rgb(0xB07AFF).into()));
     // No dot anywhere on the right side (neither at the middle nor at the
     // old upper operation-dot position).
-    let right_x = rect.origin.x + rect.size.width - dot_size / 2.0;
+    let right_x = rect.origin.x + rect.size.width - port_center_inset;
     assert!(
         !centers
             .iter()
             .any(|center| (center.0 - right_x).abs() < 3.0),
         "unexpected dot on the right side: {centers:?}"
+    );
+
+    let (shadow_painted, card_outline_painted, port_outline_painted) = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let scene = window.rendered_scene();
+        let shadow_painted = scene.shadows.iter().any(|shadow| {
+            let bounds = shadow.shape_bounds.map(|value| value.as_f32() / scale);
+            (bounds.origin.x - rect.origin.x).abs() < 2.0
+                && (bounds.origin.y - rect.origin.y - 4.0).abs() < 2.0
+                && (bounds.size.width - rect.size.width).abs() < 4.0
+                && (bounds.size.height - rect.size.height).abs() < 4.0
+                && (shadow.blur_radius.as_f32() / scale - 14.0).abs() < 0.1
+                && (shadow.color.a - 0.33).abs() < 0.02
+        });
+        let card_outline_painted = scene.quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            (bounds.size.width - rect.size.width).abs() < 4.0
+                && (bounds.size.height - rect.size.height).abs() < 4.0
+                && (quad.border_widths.top.as_f32() / scale - 1.0).abs() < 0.01
+                && quad.border_color == gpui_kit::rgb(0x303748).into()
+        });
+        let port_outline_painted = scene.quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            let center = bounds_center(&bounds);
+            bounds.size.width >= 8.0
+                && bounds.size.width <= 16.0
+                && bounds.size.height >= 8.0
+                && bounds.size.height <= 16.0
+                && (center.0 - left_middle.0).abs() < 3.0
+                && (center.1 - left_middle.1).abs() < 3.0
+                && (quad.border_widths.top.as_f32() / scale - 1.0).abs() < 0.01
+                && quad.border_color == gpui_kit::rgb(0x10141C).into()
+        });
+        (shadow_painted, card_outline_painted, port_outline_painted)
+    });
+    assert!(shadow_painted, "operation card shadow missing from scene");
+    assert!(card_outline_painted, "default card outline missing from scene");
+    assert!(
+        port_outline_painted,
+        "dark connector outline missing from scene"
+    );
+
+    // Headless hover: dispatch through GPUI's normal event path, never through
+    // the operating system or the physical mouse.
+    ui.simulate_mouse_move(
+        gpui_kit::Point::new(gpui_kit::px(left_middle.0), gpui_kit::px(left_middle.1)),
+        None,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    let (hovered_dot, white_outline_painted, accent_outline_painted) = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let scene = window.rendered_scene();
+        let hovered_dot = scene
+            .quads
+            .iter()
+            .find(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 6.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 6.0
+                    && bounds.size.height <= 16.0
+                    && (center.0 - left_middle.0).abs() < 3.0
+                    && (center.1 - left_middle.1).abs() < 3.0
+                    && quad.background.as_solid() == Some(gpui_kit::rgb(0xB07AFF).into())
+            })
+            .map(|quad| painted_quad_bounds(quad, scale));
+        let white_outline_painted = scene.quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            let center = bounds_center(&bounds);
+            bounds.size.width >= 8.0
+                && bounds.size.width <= 18.0
+                && bounds.size.height >= 8.0
+                && bounds.size.height <= 18.0
+                && (center.0 - left_middle.0).abs() < 3.0
+                && (center.1 - left_middle.1).abs() < 3.0
+                && (quad.border_widths.top.as_f32() / scale - 1.4).abs() < 0.25
+                && quad.border_color == gpui_kit::rgb(0xFFFFFF).into()
+        });
+        let accent_outline_painted = scene.quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            (bounds.size.width - rect.size.width).abs() < 4.0
+                && (bounds.size.height - rect.size.height).abs() < 4.0
+                && (quad.border_widths.top.as_f32() / scale - 1.0).abs() < 0.01
+                && quad.border_color == gpui_kit::rgb(0xB07AFF).into()
+        });
+        (hovered_dot, white_outline_painted, accent_outline_painted)
+    });
+    let hovered_dot = hovered_dot.expect("hovered connector quad painted");
+    assert!(
+        hovered_dot.size.width > dot_size,
+        "connector did not grow on hover: {hovered_dot:?}"
+    );
+    let hovered_center = bounds_center(&hovered_dot);
+    assert!(
+        (hovered_center.0 - left_middle.0).abs() < 0.5,
+        "hover moved the connector horizontally beyond pixel snapping: center {hovered_center:?}, expected {left_middle:?}, bounds {hovered_dot:?}"
+    );
+    assert!(
+        (hovered_center.1 - left_middle.1).abs() < 0.5,
+        "hover moved the connector vertically beyond pixel snapping: center {hovered_center:?}, expected {left_middle:?}, bounds {hovered_dot:?}"
+    );
+    assert!(white_outline_painted, "white hover outline missing");
+    assert!(accent_outline_painted, "accent card hover outline missing");
+
+    ui.simulate_mouse_move(
+        gpui_kit::Point::new(gpui_kit::px(0.0), gpui_kit::px(0.0)),
+        None,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    let restored_width = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .iter()
+            .find(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 6.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 6.0
+                    && bounds.size.height <= 16.0
+                    && (center.0 - left_middle.0).abs() < 3.0
+                    && (center.1 - left_middle.1).abs() < 3.0
+                    && quad.background.as_solid() == Some(gpui_kit::rgb(0xB07AFF).into())
+            })
+            .map(|quad| painted_quad_bounds(quad, scale).size.width)
+    });
+    assert!(
+        restored_width.is_some_and(|width| (width - dot_size).abs() < 0.1),
+        "connector did not return to its resting size: {restored_width:?}"
+    );
+
+    ui.update(|_, cx| {
+        canvas.update(cx, |canvas, cx| {
+            canvas.select_node(Some(operation), cx);
+        });
+    });
+    ui.refresh().unwrap();
+    let selected_outline_painted = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        window.rendered_scene().quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            (bounds.size.width - rect.size.width).abs() < 4.0
+                && (bounds.size.height - rect.size.height).abs() < 4.0
+                && (quad.border_widths.top.as_f32() / scale - 2.0).abs() < 0.01
+                && quad.border_color == gpui_kit::rgb(0x66B8F6).into()
+        })
+    });
+    assert!(
+        selected_outline_painted,
+        "blue 2px selection outline missing"
     );
 }
 
@@ -1142,9 +1472,292 @@ fn document_picker_filter_matches_supported_solidworks_files() {
 }
 
 #[test]
-fn drawing_nodes_use_the_requested_yellow_background() {
-    let (background, _) = SolidWorksFileKind::Drawing.colors();
-    assert_eq!(background, gpui_kit::rgb(0x702E4A));
+fn shader_demo_palettes_cover_files_and_operations() {
+    assert_eq!(
+        SolidWorksFileKind::Part.colors(),
+        (gpui_kit::rgb(0x244E6C), gpui_kit::rgb(0x42C6F8))
+    );
+    assert_eq!(
+        SolidWorksFileKind::Assembly.colors(),
+        (gpui_kit::rgb(0x22604A), gpui_kit::rgb(0x4CDE86))
+    );
+    assert_eq!(
+        SolidWorksFileKind::Drawing.colors(),
+        (gpui_kit::rgb(0x702E4A), gpui_kit::rgb(0xF66694))
+    );
+    assert_eq!(
+        operation_colors(),
+        (gpui_kit::rgb(0x58347E), gpui_kit::rgb(0xB07AFF))
+    );
+    let operation = NodeData::Operation {
+        label: "Test".to_owned(),
+        source_paths: Vec::new(),
+    };
+    assert_eq!(operation.colors(), operation_colors());
+}
+
+#[gpui_kit::test]
+fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestAppContext) {
+    fn add_input(
+        store: &mut CanvasStore,
+        kind: &'static str,
+        path: &str,
+        x: f32,
+        y: f32,
+    ) -> NodeId {
+        store
+            .add_node_with_ports(
+                Node::new(
+                    kind,
+                    CanvasPoint::new(x, y),
+                    NodeData::input(PathBuf::from(path)),
+                )
+                .with_fixed_size(CanvasSize::new(
+                    SOLIDWORKS_NODE_WIDTH,
+                    SOLIDWORKS_NODE_HEIGHT,
+                )),
+                file_node_ports(NodeId::new()),
+            )
+            .unwrap()
+    }
+
+    fn add_bom(
+        store: &mut CanvasStore,
+        name: &str,
+        file: &str,
+        is_assembly: bool,
+        quantity: u32,
+        x: f32,
+        y: f32,
+    ) -> NodeId {
+        store
+            .add_node_with_ports(
+                Node::new(
+                    if is_assembly { "Sous-ensemble" } else { "Pièce" },
+                    CanvasPoint::new(x, y),
+                    NodeData::BomComponent {
+                        name: name.to_owned(),
+                        path: format!("{name}@Root"),
+                        file_path: Some(file.to_owned()),
+                        is_assembly,
+                        suppressed: false,
+                        hidden: false,
+                        quantity,
+                        properties: CustomProperties::new(),
+                        sheet_metal: Default::default(),
+                    },
+                )
+                .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+                file_node_ports(NodeId::new()),
+            )
+            .unwrap()
+    }
+
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let part = add_input(&mut store, "Pièce", "part.sldprt", 50.0, 50.0);
+    let assembly = add_input(&mut store, "Assemblage", "assembly.sldasm", 300.0, 50.0);
+    let drawing = add_input(&mut store, "Plan", "drawing.slddrw", 550.0, 50.0);
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "Action",
+                CanvasPoint::new(800.0, 50.0),
+                NodeData::Operation {
+                    label: "Creation des DXF".to_owned(),
+                    source_paths: Vec::new(),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let bom_part = add_bom(
+        &mut store,
+        "Pièce groupée",
+        "part.sldprt",
+        false,
+        2,
+        50.0,
+        250.0,
+    );
+    let bom_assembly = add_bom(
+        &mut store,
+        "Sous-assemblage",
+        "assembly.sldasm",
+        true,
+        1,
+        300.0,
+        250.0,
+    );
+    let group = store
+        .add_node_with_ports(
+            Node::new(
+                "Groupe",
+                CanvasPoint::new(550.0, 250.0),
+                NodeData::Group {
+                    label: "Groupe".to_owned(),
+                    source_paths: vec![PathBuf::from("a"), PathBuf::from("b")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured_rects
+            .borrow_mut()
+            .insert(ctx.item.id, ctx.item.screen_rect());
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(1200.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("shader-categories", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rects = rects.borrow().clone();
+
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        let expectations = [
+            (part, gpui_kit::rgb(0x244E6C), gpui_kit::rgb(0x42C6F8)),
+            (
+                assembly,
+                gpui_kit::rgb(0x22604A),
+                gpui_kit::rgb(0x4CDE86),
+            ),
+            (
+                drawing,
+                gpui_kit::rgb(0x702E4A),
+                gpui_kit::rgb(0xF66694),
+            ),
+            (
+                operation,
+                gpui_kit::rgb(0x58347E),
+                gpui_kit::rgb(0xB07AFF),
+            ),
+            (
+                bom_part,
+                gpui_kit::rgb(0x244E6C),
+                gpui_kit::rgb(0x42C6F8),
+            ),
+            (
+                bom_assembly,
+                gpui_kit::rgb(0x22604A),
+                gpui_kit::rgb(0x4CDE86),
+            ),
+        ];
+
+        for (node, header_color, accent_color) in expectations {
+            let rect = rects.get(&node).copied().expect("node rect captured");
+            let body_painted = quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                (bounds.origin.x - rect.origin.x).abs() < 0.05
+                    && (bounds.origin.y - rect.origin.y).abs() < 0.05
+                    && (bounds.size.width - rect.size.width).abs() < 0.05
+                    && (bounds.size.height - rect.size.height).abs() < 0.05
+                    && quad.background.as_solid() == Some(gpui_kit::rgb(0x1A1E27).into())
+            });
+            let header_painted = quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                bounds.origin.x >= rect.origin.x
+                    && bounds.origin.y >= rect.origin.y
+                    && bounds.origin.y < rect.origin.y + 15.0
+                    && bounds.origin.x + bounds.size.width
+                        <= rect.origin.x + rect.size.width
+                    && (bounds.size.width - rect.size.width + 14.0).abs() < 2.0
+                    && bounds.size.height > 8.0
+                    && bounds.size.height < 32.0
+                    && quad.background.as_solid() == Some(header_color.into())
+            });
+            let accent_dot_painted = quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= rect.origin.x - 2.0
+                    && center.0 <= rect.origin.x + rect.size.width + 2.0
+                    && center.1 >= rect.origin.y - 2.0
+                    && center.1 <= rect.origin.y + rect.size.height + 2.0
+                    && quad.background.as_solid() == Some(accent_color.into())
+            });
+            let operation_dot_painted = quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= rect.origin.x - 2.0
+                    && center.0 <= rect.origin.x + rect.size.width + 2.0
+                    && center.1 >= rect.origin.y - 2.0
+                    && center.1 <= rect.origin.y + rect.size.height + 2.0
+                    && quad.background.as_solid() == Some(gpui_kit::rgb(0xB07AFF).into())
+            });
+
+            assert!(body_painted, "dark body missing for {node:?}");
+            assert!(header_painted, "colored header missing for {node:?}");
+            assert!(accent_dot_painted, "accent dot missing for {node:?}");
+            assert!(
+                operation_dot_painted,
+                "purple operation dot missing for {node:?}"
+            );
+        }
+
+        let group_rect = rects.get(&group).copied().expect("group rect captured");
+        let group_surface_painted = quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            (bounds.origin.x - group_rect.origin.x).abs() < 0.05
+                && (bounds.origin.y - group_rect.origin.y).abs() < 0.05
+                && (bounds.size.width - group_rect.size.width).abs() < 0.05
+                && (bounds.size.height - group_rect.size.height).abs() < 0.05
+                && quad.background.as_solid() == Some(gpui_kit::rgba(0x181E2A70).into())
+        });
+        let group_dot_painted = quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            let center = bounds_center(&bounds);
+            bounds.size.width >= 5.0
+                && bounds.size.width <= 16.0
+                && bounds.size.height >= 5.0
+                && bounds.size.height <= 16.0
+                && center.0 >= group_rect.origin.x - 2.0
+                && center.0 <= group_rect.origin.x + group_rect.size.width + 2.0
+                && center.1 >= group_rect.origin.y - 2.0
+                && center.1 <= group_rect.origin.y + group_rect.size.height + 2.0
+                && quad.background.as_solid() == Some(gpui_kit::rgb(0x6886B0).into())
+        });
+        let group_operation_dot_painted = quads.iter().any(|quad| {
+            let bounds = painted_quad_bounds(quad, scale);
+            let center = bounds_center(&bounds);
+            bounds.size.width >= 5.0
+                && bounds.size.width <= 16.0
+                && bounds.size.height >= 5.0
+                && bounds.size.height <= 16.0
+                && center.0 >= group_rect.origin.x - 2.0
+                && center.0 <= group_rect.origin.x + group_rect.size.width + 2.0
+                && center.1 >= group_rect.origin.y - 2.0
+                && center.1 <= group_rect.origin.y + group_rect.size.height + 2.0
+                && quad.background.as_solid() == Some(gpui_kit::rgb(0xB07AFF).into())
+        });
+        assert!(group_surface_painted, "translucent group surface missing");
+        assert!(group_dot_painted, "group hierarchy dot missing");
+        assert!(
+            group_operation_dot_painted,
+            "group purple operation dot missing"
+        );
+    });
 }
 
 #[test]
@@ -1251,7 +1864,7 @@ fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
         assert_eq!(graph.nodes.get(&first).unwrap().container, Some(group.id));
         assert_eq!(graph.nodes.get(&second).unwrap().container, Some(group.id));
         assert!(group.pos.x < 100.0 && group.pos.y < 100.0);
-        // The frame carries the orange operations port like any node, so a
+        // The frame carries the purple operations port like any node, so a
         // grouped operation can be created from it.
         assert!(graph
             .ports
@@ -1335,7 +1948,7 @@ fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext
             .filter_map(|quad| {
                 let bounds = quad.bounds.map(|value| value.as_f32() / scale);
                 // The quantity badge: small rounded quad in the right half of
-                // the node (the port dots are 10px, the badge is ~20x24).
+                // the node (the port dots are 12px, the badge is ~20x24).
                 (bounds.size.width > 15.0
                     && bounds.size.width < 40.0
                     && bounds.size.height > 15.0
@@ -1824,7 +2437,7 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
             .into_iter()
             .filter_map(|quad| {
                 let bounds = quad.bounds.map(|value| value.as_f32() / scale);
-                // Port dots are ~10px; the card background and text are not quads.
+                // Port dots are 12px; card and header quads are much larger.
                 (bounds.size.width > 6.0
                     && bounds.size.width < 16.0
                     && bounds.size.height > 6.0
@@ -1844,14 +2457,318 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
             .any(|&(center_x, center_y)| (center_x - x).abs() < 3.0 && (center_y - y).abs() < 3.0)
     };
     // Node spans x 100..320, y 100..(100 + BOM_NODE_HEIGHT) at zoom 1. The
-    // hierarchy dots sit at the vertical center of each side, the orange
+    // hierarchy dots sit at the vertical center of each side, the purple
     // operations dot above the right one (ratio 0.22 of the side height).
     let node_top = 100.0;
     let middle_y = node_top + BOM_NODE_HEIGHT / 2.0;
-    let orange_y = node_top + (BOM_NODE_HEIGHT - 10.0) * 0.22 + 5.0;
-    assert!(has_dot_near(105.0, middle_y), "left hierarchy dot painted");
-    assert!(has_dot_near(315.0, middle_y), "right hierarchy dot painted");
-    assert!(has_dot_near(315.0, orange_y), "orange operations dot painted");
+    let purple_y = node_top + (BOM_NODE_HEIGHT - 10.0) * 0.22 + 5.0;
+    assert!(has_dot_near(112.0, middle_y), "left hierarchy dot painted");
+    assert!(has_dot_near(308.0, middle_y), "right hierarchy dot painted");
+    assert!(has_dot_near(308.0, purple_y), "purple operations dot painted");
+}
+
+#[gpui_kit::test]
+fn derived_branch_wires_reach_inset_decorative_dots(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let file_node = |name: &str, x: f32, y: f32| {
+        Node::new(
+            "solidworks_input",
+            CanvasPoint::new(x, y),
+            NodeData::input(PathBuf::from(name)),
+        )
+        .with_fixed_size(CanvasSize::new(
+            SOLIDWORKS_NODE_WIDTH,
+            SOLIDWORKS_NODE_HEIGHT,
+        ))
+    };
+    let parent = store
+        .add_node_with_ports(
+            file_node("parent.SLDASM", 100.0, 200.0),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let first = store
+        .add_node_with_ports(
+            file_node("first.SLDPRT", 400.0, 100.0).with_branch_parent(parent, 0),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let second = store
+        .add_node_with_ports(
+            file_node("second.SLDPRT", 400.0, 300.0).with_branch_parent(parent, 1),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let lonely = store
+        .add_node_with_ports(
+            file_node("lonely.SLDPRT", 650.0, 450.0),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        if [parent, first, second, lonely].contains(&ctx.item.id) {
+            captured_rects
+                .borrow_mut()
+                .insert(ctx.item.id, ctx.item.screen_rect());
+        }
+        create_node_renderer_with_derived_branches(None, true)(store, ctx, window, cx)
+    });
+    let mut profile = CanvasProfile::workflow();
+    profile.drop.orientation = BranchLayoutMode::Right;
+    profile.scene.structural_connectors =
+        StructuralConnectorMode::derived(EdgeRoute::fork_spine());
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("derived-port-test", store.clone(), renderer, cx)
+                .with_profile(profile)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let routes = ui.read(|cx| {
+        let view = canvas.read(cx).view_snapshot();
+        [first, second].map(|child| view.structural_route(child).map(|route| route.endpoints))
+    });
+    let assert_point = |actual: CanvasPoint, expected: CanvasPoint, label: &str| {
+        assert!(
+            (actual.x - expected.x).abs() < 0.01 && (actual.y - expected.y).abs() < 0.01,
+            "{label}: actual {actual:?}, expected {expected:?}"
+        );
+    };
+    for (index, child) in [first, second].into_iter().enumerate() {
+        let endpoints = routes[index].unwrap_or_else(|| panic!("derived route missing for {child:?}"));
+        assert_point(
+            endpoints.source.point,
+            CanvasPoint::new(100.0 + SOLIDWORKS_NODE_WIDTH, 200.0 + SOLIDWORKS_NODE_HEIGHT / 2.0),
+            "parent frame attachment",
+        );
+        let child_y = if index == 0 { 100.0 } else { 300.0 };
+        assert_point(
+            endpoints.target.point,
+            CanvasPoint::new(400.0, child_y + SOLIDWORKS_NODE_HEIGHT / 2.0),
+            "child frame attachment",
+        );
+    }
+
+    let path_paints = ui.update(painted_path_colors);
+    let structural_color = canvas_appearance().theme.edge_structural;
+    let painted_rects = rects.borrow();
+    for (node, right_side) in [(parent, true), (first, false), (second, false)] {
+        let rect = painted_rects[&node];
+        let y = rect.origin.y + rect.size.height / 2.0;
+        let (min_x, max_x) = if right_side {
+            (
+                rect.origin.x + rect.size.width - 12.0,
+                rect.origin.x + rect.size.width,
+            )
+        } else {
+            (rect.origin.x, rect.origin.x + 12.0)
+        };
+        assert!(
+            has_horizontal_stub(&path_paints, structural_color, min_x, max_x, y, 5.0),
+            "missing painted branch stub for {node:?} at x {min_x}..{max_x}, y {y}: {path_paints:?}"
+        );
+    }
+    let lonely_rect = painted_rects[&lonely];
+    let lonely_y = lonely_rect.origin.y + lonely_rect.size.height / 2.0;
+    assert!(
+        !has_horizontal_stub(
+            &path_paints,
+            structural_color,
+            lonely_rect.origin.x,
+            lonely_rect.origin.x + 12.0,
+            lonely_y,
+            5.0,
+        ),
+        "unconnected left decorative dot gained a wire stub"
+    );
+    assert!(
+        !has_horizontal_stub(
+            &path_paints,
+            structural_color,
+            lonely_rect.origin.x + lonely_rect.size.width - 12.0,
+            lonely_rect.origin.x + lonely_rect.size.width,
+            lonely_y,
+            5.0,
+        ),
+        "unconnected right decorative dot gained a wire stub"
+    );
+    drop(painted_rects);
+
+    ui.update(|window, cx| {
+        canvas.update(cx, |canvas, cx| {
+            canvas.toggle_view_collapsed(parent, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let view = canvas.read(cx).view_snapshot();
+        assert!(!view.is_node_effectively_visible(first));
+        assert!(!view.is_node_effectively_visible(second));
+    });
+    let collapsed_paints = ui.update(painted_path_colors);
+    let collapsed_rects = rects.borrow();
+    let parent_rect = collapsed_rects[&parent];
+    let parent_y = parent_rect.origin.y + parent_rect.size.height / 2.0;
+    assert!(
+        !has_horizontal_stub(
+            &collapsed_paints,
+            structural_color,
+            parent_rect.origin.x + parent_rect.size.width - 12.0,
+            parent_rect.origin.x + parent_rect.size.width,
+            parent_y,
+            5.0,
+        ),
+        "collapsed parent kept a stub toward hidden children: {collapsed_paints:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn operation_wire_anchors_and_stubs_follow_inset_ports(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let source = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 200.0),
+                NodeData::input(PathBuf::from("assembly.sldasm")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let target = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(450.0, 200.0),
+                NodeData::Operation {
+                    label: "Creation STEP".to_owned(),
+                    source_paths: vec![PathBuf::from("assembly.sldasm")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == source && port.key == OPERATION_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == target && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    let edge = store
+        .transaction(|transaction| {
+            transaction.add_edge(
+                Edge::between_ports(source, source_port, target, target_port)
+                    .with_kind(EdgeKind::Flow),
+            )
+        })
+        .unwrap();
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        if [source, target].contains(&ctx.item.id) {
+            captured_rects
+                .borrow_mut()
+                .insert(ctx.item.id, ctx.item.screen_rect());
+        }
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("operation-port-test", store.clone(), renderer, cx)
+                .with_profile(CanvasProfile::workflow())
+                .with_appearance(canvas_appearance())
+                .with_edge_style_resolver(jellyflow_gpui_kit::edge_style_resolver(edge_style))
+        },
+    );
+    let canvas = window.root(cx).unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let endpoints = ui
+        .read(|cx| {
+            canvas
+                .read(cx)
+                .view_snapshot()
+                .edge_route(edge)
+                .map(|route| route.endpoints)
+        })
+        .expect("authored operation route cached");
+    let assert_point = |actual: CanvasPoint, expected: CanvasPoint, label: &str| {
+        assert!(
+            (actual.x - expected.x).abs() < 0.5 && (actual.y - expected.y).abs() < 0.5,
+            "{label}: actual {actual:?}, expected {expected:?} (pixel snapping tolerance)"
+        );
+    };
+    assert_point(
+        endpoints.source.point,
+        CanvasPoint::new(
+            100.0 + SOLIDWORKS_NODE_WIDTH - 12.0,
+            200.0 + (SOLIDWORKS_NODE_HEIGHT - 10.0) * 0.22 + 5.0,
+        ),
+        "source operation anchor",
+    );
+    assert_point(
+        endpoints.target.point,
+        CanvasPoint::new(450.0 + 12.0, 200.0 + OPERATION_NODE_HEIGHT / 2.0),
+        "target operation anchor",
+    );
+
+    let path_paints = ui.update(painted_path_colors);
+    let orange = gpui_kit::rgb(0xE67E22).into();
+    let rects = rects.borrow();
+    let source_rect = rects[&source];
+    let source_y = source_rect.origin.y
+        + (source_rect.size.height - 10.0) * 0.22
+        + 5.0;
+    assert!(
+        has_horizontal_stub(
+            &path_paints,
+            orange,
+            source_rect.origin.x + source_rect.size.width - 12.0,
+            source_rect.origin.x + source_rect.size.width,
+            source_y,
+            8.0,
+        ),
+        "source operation stub missing: {path_paints:?}"
+    );
+    let target_rect = rects[&target];
+    let target_y = target_rect.origin.y + target_rect.size.height / 2.0;
+    assert!(
+        has_horizontal_stub(
+            &path_paints,
+            orange,
+            target_rect.origin.x,
+            target_rect.origin.x + 12.0,
+            target_y,
+            8.0,
+        ),
+        "target operation stub missing: {path_paints:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -2079,7 +2996,7 @@ fn graph_json_round_trip_preserves_the_whole_graph() {
         CanvasPoint::new(500.0, 100.0),
     )
     .unwrap();
-    // An operation node wired from the input's orange port.
+    // An operation node wired from the input's purple port.
     let operation = store
         .add_node_with_ports(
             Node::new(
@@ -2407,7 +3324,7 @@ fn sheet_metal_paths_under_finds_tole_components() {
         CanvasPoint::new(500.0, 100.0),
     )
     .unwrap();
-    // An Extraction à plat operation node wired from the assembly's orange port.
+    // An Extraction à plat operation node wired from the assembly's purple port.
     let operation = store
         .add_node_with_ports(
             Node::new(

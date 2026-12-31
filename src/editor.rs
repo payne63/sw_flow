@@ -5,7 +5,9 @@ use crate::operations::{
     DxfCreationOutcome, StepCreationOutcome, run_dxf_creation, run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
-use crate::renderer::{canvas_appearance, create_node_renderer, edge_style};
+use crate::renderer::{
+    canvas_appearance, create_node_renderer_with_derived_branches, edge_style,
+};
 use crate::workflow::{
     branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
     BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT,
@@ -294,7 +296,7 @@ impl SwFlowEditor {
             FlowCanvas::new(
                 "id",
                 xgraph_store.clone(),
-                create_node_renderer(Some(weak_self.clone())),
+                create_node_renderer_with_derived_branches(Some(weak_self.clone()), true),
                 cx,
             )
                 .with_profile(canvas_profile)
@@ -464,7 +466,7 @@ impl SwFlowEditor {
     }
 
     /// Groups a multi-selection into an encompassing frame node. The frame
-    /// carries the orange operations port like any node, and its data holds
+    /// carries the purple operations port like any node, and its data holds
     /// every member file path, so an operation created from it applies to the
     /// whole group. Frame creation and membership links land in a single
     /// transaction: one undo step ungroups everything.
@@ -541,7 +543,7 @@ impl SwFlowEditor {
 
         match result {
             Ok(group) => {
-                // Select the new frame so its own selection bar (and orange
+                // Select the new frame so its own selection bar (and purple
                 // port) is immediately available.
                 self.canvas.update(cx, |canvas, cx| {
                     canvas.select_node(Some(group), cx);
@@ -595,7 +597,7 @@ impl SwFlowEditor {
             return;
         }
 
-        // Only the orange operations port opens the operation menu: a wire
+        // Only the purple operations port opens the operation menu: a wire
         // dragged from the hierarchy-side `out` dot or anywhere else keeps
         // doing nothing, so the two connectors stay independent.
         let from_operation_port = {
@@ -750,7 +752,7 @@ impl SwFlowEditor {
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
                 let target =
                     transaction.add_node_with_ports(node, operation_node_ports(NodeId::new()))?;
-                // The wire starts at the orange operations port, not at the
+                // The wire starts at the purple operations port, not at the
                 // hierarchy-side `out` dot.
                 let source_port = transaction
                     .graph()
@@ -1593,7 +1595,7 @@ fn selection_bar(
             SelectionBarAction::ToggleFold,
         ),
         // Grouping needs at least two nodes; the frame it creates carries the
-        // orange operations port, so a grouped operation applies to every
+        // purple operations port, so a grouped operation applies to every
         // member file.
         ("group", "Group", "Group", nodes.len() >= 2, SelectionBarAction::Group),
         (

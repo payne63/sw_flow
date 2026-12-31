@@ -6,7 +6,7 @@ pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
 pub(crate) const INPUT_PORT_KEY: &str = "in";
 pub(crate) const OUTPUT_PORT_KEY: &str = "out";
-/// Dedicated operations connector: the orange dot above the hierarchy-side
+/// Dedicated operations connector: the purple dot above the hierarchy-side
 /// `out` dot. Only a wire dragged from this port opens the operation menu,
 /// so adding operations stays independent from the hierarchy connector.
 pub(crate) const OPERATION_PORT_KEY: &str = "op";
@@ -20,7 +20,7 @@ pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
 }
 
 /// Ports of a file node (imported part or assembly, BOM component): only the
-/// orange operations connector. The hierarchy-side dots stay on the card as
+/// purple operations connector. The hierarchy-side dots stay on the card as
 /// pure decoration — the derived branch lines attach at side centers, not at
 /// ports — so dragging them moves the node instead of starting a wire.
 /// Operation and group nodes keep the full [`workflow_ports`] set.
@@ -29,7 +29,7 @@ pub(crate) fn file_node_ports(node: NodeId) -> [Port; 1] {
 }
 
 /// Ports of an operation node: a single input connector on the left, drawn
-/// orange at mid-height, where the incoming wire from the source node
+/// purple at mid-height, where the incoming wire from the source node
 /// attaches. No white junction dots, no right-side connector.
 pub(crate) fn operation_node_ports(node: NodeId) -> [Port; 1] {
     [Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left)]

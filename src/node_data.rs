@@ -42,6 +42,12 @@ pub(crate) enum NodeData {
     },
 }
 
+/// Purple header and accent shared by operation cards, their Process button
+/// and the dedicated operation ports on source nodes.
+pub(crate) fn operation_colors() -> (Rgba, Rgba) {
+    (rgb(0x58347E), rgb(0xB07AFF))
+}
+
 pub(crate) type CustomProperties = std::collections::BTreeMap<String, Option<String>>;
 
 impl NodeData {
@@ -74,8 +80,26 @@ impl NodeData {
         }
     }
 
+    /// Header and accent colors from the Jellyflow shader demo. The outer
+    /// card is dark for every category; these colors paint its header, badges
+    /// and connection dots.
+    pub(crate) fn colors(&self) -> (Rgba, Rgba) {
+        match self {
+            Self::SolidWorksInput { file_kind, .. } => file_kind.colors(),
+            Self::BomComponent { is_assembly, .. } => {
+                if *is_assembly {
+                    SolidWorksFileKind::Assembly.colors()
+                } else {
+                    SolidWorksFileKind::Part.colors()
+                }
+            }
+            Self::Operation { .. } => operation_colors(),
+            Self::Group { .. } => (rgb(0x2C384C), rgb(0x6886B0)),
+        }
+    }
+
     /// Every file this node stands for: one path for single-file nodes, all
-    /// member paths for a group. A wire dropped from the orange operations
+    /// member paths for a group. A wire dropped from the purple operations
     /// port offers the operations common to all of them.
     pub(crate) fn source_paths(&self) -> Vec<&Path> {
         match self {
@@ -279,9 +303,9 @@ impl SolidWorksFileKind {
 
     pub(crate) fn colors(self) -> (Rgba, Rgba) {
         match self {
-            Self::Part => (rgb(0x315F87), rgb(0x6FA8DC)),
-            Self::Assembly => (rgb(0x28634D), rgb(0x57B894)),
-            Self::Drawing => (rgb(0x702E4A), rgb(0x9189B5)),
+            Self::Part => (rgb(0x244E6C), rgb(0x42C6F8)),
+            Self::Assembly => (rgb(0x22604A), rgb(0x4CDE86)),
+            Self::Drawing => (rgb(0x702E4A), rgb(0xF66694)),
         }
     }
 

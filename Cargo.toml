@@ -15,4 +15,5 @@ solidworks-automation = { path = "../solidworks-automation" }
 sw-file-direct-acces = { path = "../sw-file-direct-acces" }
 
 [dev-dependencies]
+gpui = { version = "0.3.0", features = ["bench-support", "test-support"] }
 gpui-kit = { version = "1", features = ["test-support"] }

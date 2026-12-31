@@ -1,16 +1,28 @@
-use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
+use crate::node_data::{NodeData, description, operation_colors, part_number};
 use crate::editor::SwFlowEditor;
 use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY};
 
-/// Vertical ratio along the node side for the orange operations dot: above
+/// Vertical ratio along the node side for the purple operations dot: above
 /// the centered hierarchy-side `out` dot, so the two connectors stay
 /// visually independent.
 const OPERATION_PORT_RATIO: f32 = 0.22;
-use gpui_kit::base::StyledExt;
+/// Visible socket diameter and horizontal center inset from the card frame.
+const PORT_VISIBLE_SIZE: f32 = 12.0;
+const PORT_HIT_SIZE: f32 = 14.0;
+const PORT_CENTER_INSET: f32 = 12.0;
+use gpui_kit::base::{StyledExt, box_shadow};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
+
+#[derive(Clone, Copy)]
+struct WireStub {
+    color: Hsla,
+    width: f32,
+    dash: Option<(f32, f32)>,
+    round_cap: bool,
+}
 
 pub(crate) fn canvas_appearance() -> CanvasAppearance {
     CanvasAppearance::default()
@@ -29,9 +41,8 @@ pub(crate) fn edge_style(
 ) -> jellyflow_gpui_kit::EdgeStyle {
     if let EdgeStyleTarget::Edge { target: node, .. } = target {
         if node_is_operation(store.read(cx), *node) {
-            // Dashed wire in the same orange as the operation connectors,
-            // so operation links stay visually distinct from the solid
-            // hierarchy branch lines.
+            // Keep the established orange dashed wire independent from the
+            // purple operation-card and connector palette.
             return jellyflow_gpui_kit::EdgeStyle::new()
                 .with_color(rgb(0xE67E22).into())
                 .with_dash(10., 5.0)
@@ -51,8 +62,18 @@ pub(crate) fn node_is_operation(store: &CanvasStore, node: NodeId) -> bool {
         .is_some_and(|node| matches!(node.data, NodeData::Operation { .. }))
 }
 
+#[cfg(test)]
 pub(crate) fn create_node_renderer(
     host: Option<WeakEntity<SwFlowEditor>>,
+) -> NodeRenderer<CanvasStore> {
+    create_node_renderer_with_derived_branches(host, false)
+}
+
+/// `derived_branches` must match the canvas profile: decorative hierarchy
+/// dots need a foreground stub only when derived structural routes are active.
+pub(crate) fn create_node_renderer_with_derived_branches(
+    host: Option<WeakEntity<SwFlowEditor>>,
+    derived_branches: bool,
 ) -> NodeRenderer<CanvasStore> {
     node_renderer_mut(move |store, ctx, _window, cx| {
         let graph: &CanvasStore = store.read(cx);
@@ -98,53 +119,89 @@ pub(crate) fn create_node_renderer(
             .find(|port| port.node == ctx.item.id && port.key == OPERATION_PORT_KEY)
             .map(|port| port.id);
 
+        // Jellyflow shader-demo card: dark outer surface, colored header,
+        // fine border and a soft drop shadow. Selection and hover keep the
+        // demo's blue selection and category-accent hover colors.
+        let (header_color, accent_color) = node.data.colors();
+        let card_border = if ctx.item.selected {
+            rgb(0x66B8F6)
+        } else if ctx.item.hovered {
+            accent_color
+        } else {
+            rgb(0x303748)
+        };
+        let card_border_width = if ctx.item.selected { 2.0 } else { 1.0 };
+        let card_shadow = || {
+            vec![box_shadow(
+                px(0.0),
+                px(scale(4.0)),
+                px(scale(14.0)),
+                px(0.0),
+                hsla(0.0, 0.0, 0.0, 0.33),
+            )]
+        };
+        let card_frame = |vertical_padding: f32, gap: f32| {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .px(px(scale(6.0)))
+                .py(px(scale(vertical_padding)))
+                .gap(px(scale(gap)))
+                .overflow_hidden()
+                .rounded(px(scale(8.0)))
+                .bg(rgb(0x1A1E27))
+                .border(px(card_border_width))
+                .border_color(card_border)
+                .shadow(card_shadow())
+                .text_color(rgb(0xECEFF4))
+        };
+        // Splitting the horizontal padding between the frame (6 px) and the
+        // header/body rows (6 px) keeps every text at its former x position.
+        // The header has no extra vertical padding, so fixed-height cards keep
+        // their former text rhythm and cannot clip their lowest row.
+        let header = |title: String, font_size: f32| {
+            div()
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(scale(5.0)))
+                .bg(header_color)
+                .px(px(scale(6.0)))
+                .font_bold()
+                .text_size(px(font(font_size)))
+                .text_color(rgb(0xFFFFFF))
+                .truncate()
+                .child(title)
+        };
+
         let card = match &node.data {
             NodeData::SolidWorksInput {
                 path,
-                file_kind,
                 properties,
                 ..
             } => {
-                let (background, border) = file_kind.colors();
                 let title = part_number(properties, path);
                 let description = description(properties);
 
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .px(px(scale(12.0)))
-                    // Vertical padding absorbs the reduced node height: text
-                    // sizes and text gaps stay identical to the BOM nodes.
-                    .py(px(scale(7.0)))
-                    // Same vertical rhythm as the BOM nodes: gap 4 and the
-                    // same font sizes, so the first node's texts are spaced
-                    // like every other node's.
-                    .gap(px(scale(4.0)))
-                    .rounded(px(scale(8.0)))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .text_color(rgb(0xECEFF4))
+                card_frame(7.0, 4.0)
+                    .child(header(title, 14.0))
                     .child(
                         div()
                             .w_full()
-                            .overflow_hidden()
-                            .font_bold()
-                            .text_size(px(font(14.0)))
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .w_full()
+                            .px(px(scale(6.0)))
                             .overflow_hidden()
                             .text_size(px(font(11.0)))
-                            .text_color(rgb(0xE5EDF5))
+                            .text_color(rgb(0xCED8E8))
                             .truncate()
                             .child(description),
                     )
-                    .child(div().text_size(px(font(10.0))).child(kind))
+                    .child(
+                        div()
+                            .px(px(scale(6.0)))
+                            .text_size(px(font(10.0)))
+                            .text_color(rgb(0xCED8E8))
+                            .child(kind),
+                    )
             }
             NodeData::BomComponent {
                 name,
@@ -163,43 +220,20 @@ pub(crate) fn create_node_renderer(
                     name.clone()
                 };
                 let subtitle = file_path.as_deref().unwrap_or(path);
-                // Parts wear the same blue as SolidWorks part inputs so they
-                // stand out from the green sub-assemblies of the tree.
-                let (background, border, subtitle_color, badge_text_color) = if *is_assembly {
-                    (rgb(0x315F4A), rgb(0x57B894), rgb(0xD5E8DE), rgb(0x10231C))
+                let badge_text_color = if *is_assembly {
+                    rgb(0x10231C)
                 } else {
-                    let (background, border) = SolidWorksFileKind::Part.colors();
-                    (background, border, rgb(0xE5EDF5), rgb(0x10233A))
+                    rgb(0x10233A)
                 };
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .px(px(scale(12.0)))
-                    // Vertical padding absorbs the reduced node height: text
-                    // sizes and text gaps are unchanged.
-                    .py(px(scale(7.0)))
-                    .gap(px(scale(4.0)))
-                    .rounded(px(scale(8.0)))
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .text_color(rgb(0xECEFF4))
+                card_frame(7.0, 4.0)
+                    .child(header(title, 14.0))
                     .child(
                         div()
                             .w_full()
-                            .overflow_hidden()
-                            .font_bold()
-                            .text_size(px(font(14.0)))
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .w_full()
+                            .px(px(scale(6.0)))
                             .overflow_hidden()
                             .text_size(px(font(11.0)))
-                            .text_color(subtitle_color)
+                            .text_color(rgb(0xCED8E8))
                             .truncate()
                             .child(subtitle.to_owned()),
                     )
@@ -209,6 +243,8 @@ pub(crate) fn create_node_renderer(
                             .items_center()
                             .justify_between()
                             .gap(px(scale(6.0)))
+                            .px(px(scale(6.0)))
+                            .text_color(rgb(0xCED8E8))
                             .child(
                                 div().text_size(px(font(10.0))).child(
                                     NodeData::component_kind_label(
@@ -222,7 +258,7 @@ pub(crate) fn create_node_renderer(
                                     .flex_shrink_0()
                                     .p(px(scale(4.0)))
                                     .rounded_full()
-                                    .bg(border)
+                                    .bg(accent_color)
                                     .text_color(badge_text_color)
                                     .font_bold()
                                     .text_size(px(font(10.0)))
@@ -237,6 +273,7 @@ pub(crate) fn create_node_renderer(
                     // quantity badge, whose taller row adds to the overflow.
                     .children((*suppressed || *hidden).then(|| {
                         div()
+                            .px(px(scale(6.0)))
                             .text_size(px(font(10.0)))
                             .text_color(rgb(0xF2D38A))
                             .child(if *suppressed {
@@ -261,14 +298,14 @@ pub(crate) fn create_node_renderer(
                     .px(px(scale(8.0)))
                     .h(px(scale(20.0)))
                     .rounded(px(scale(5.0)))
-                    .bg(rgb(0xE67E22))
-                    .text_color(rgb(0xFFFFFF))
+                    .bg(accent_color)
+                    .text_color(rgb(0x21152E))
                     .font_bold()
                     .text_size(px(font(10.0)))
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xF5B041)))
+                    .hover(|style| style.bg(rgb(0xC9A7FF)))
                     .on_click(move |_, window, cx| {
                         if let Some(host) = &host {
                             let _ = host.update(cx, |this, cx| {
@@ -277,46 +314,23 @@ pub(crate) fn create_node_renderer(
                         }
                     })
                     .child("Process");
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .px(px(scale(12.0)))
-                    // Vertical padding absorbs the reduced node height: text
-                    // sizes and text gaps are unchanged.
-                    .py(px(scale(6.0)))
-                    .gap(px(scale(8.0)))
-                    .rounded(px(scale(8.0)))
-                    // Orange identity for operation nodes: soft orange fill with
-                    // a vivid orange border, same lightness relationship as the
-                    // other node kinds.
-                    .bg(rgb(0xE0A552))
-                    .border_1()
-                    .border_color(rgb(0xE67E22))
-                    .text_color(rgb(0xECEFF4))
-                    .child(
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .font_bold()
-                            .text_size(px(font(15.0)))
-                            .text_color(rgb(0xFFFFFF))
-                            .truncate()
-                            .child(node.data.display_name()),
-                    )
+                card_frame(6.0, 8.0)
+                    .child(header(node.data.display_name(), 15.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(scale(6.0)))
+                            .px(px(scale(6.0)))
+                            .text_color(rgb(0xCED8E8))
                             .child(div().text_size(px(font(11.0))).child(kind))
                             .children(running_stage.map(|stage| {
                                 div()
                                     .overflow_hidden()
                                     .text_size(px(font(10.0)))
                                     .font_bold()
-                                    .text_color(rgb(0x5F3500))
+                                    .text_color(rgb(0xE2D4F5))
                                     .truncate()
                                     .child(stage)
                             }))
@@ -330,11 +344,12 @@ pub(crate) fn create_node_renderer(
                 .flex_col()
                 .size_full()
                 .p(px(scale(10.0)))
+                .overflow_hidden()
                 .rounded(px(scale(10.0)))
-                .bg(rgb(0x1B2836))
+                .bg(rgba(0x181E2A70))
                 .border_1()
-                .border_color(rgb(0x3E5C76))
-                .text_color(rgb(0x9FB3C8))
+                .border_color(rgba(0x6886B085))
+                .text_color(rgb(0xD4E0F4))
                 .child(
                     div()
                         .w_full()
@@ -346,32 +361,166 @@ pub(crate) fn create_node_renderer(
                 ),
         };
 
-        let port_size = scale(10.0).max(6.0);
-        // Pastille visible alignée sur le côté : à fleur du bord, dans la zone
-        // de padding (12 px), pour ne chevaucher ni le texte ni déborder du
-        // nœud. Le point d'ancrage du lien (bord des bounds du port) tombe au
-        // centre.
-        let dot = |side: HandlePosition, ratio: f32, fill: Rgba, border: Rgba| {
-            let top = px((ctx.item.screen_size.height - port_size) * ratio);
+        // Sockets are larger and sit inside the card, like the shader demo.
+        // The measured anchor coincides with the visible dot's center.
+        let port_hit_size = scale(PORT_HIT_SIZE).max(8.0);
+        let port_size = scale(PORT_VISIBLE_SIZE).max(6.0);
+        let port_center_inset = scale(PORT_CENTER_INSET).max(6.0);
+        // Keep the former vertical rhythm: only diameter and horizontal inset change.
+        let port_ratio_track = scale(10.0).max(6.0);
+        let port_center_y = |ratio: f32| {
+            (ctx.item.screen_size.height - port_ratio_track) * ratio + port_ratio_track / 2.0
+        };
+        let dot = |side: HandlePosition,
+                   ratio: f32,
+                   fill: Rgba,
+                   size: f32,
+                   border: Rgba,
+                   border_width: f32| {
+            let offset = port_center_inset - size / 2.0;
+            let top = px(port_center_y(ratio) - size / 2.0);
             match side {
-                HandlePosition::Left => div().absolute().left(px(0.0)).top(top),
-                HandlePosition::Right => div().absolute().right(px(0.0)).top(top),
+                HandlePosition::Left => div().absolute().left(px(offset)).top(top),
+                HandlePosition::Right => div().absolute().right(px(offset)).top(top),
                 _ => div().absolute(),
             }
-            .size(px(port_size))
+            .size(px(size))
             .rounded_full()
             .bg(fill)
-            .border_1()
+            .border(px(border_width))
             .border_color(border)
         };
-        // `ratio` positions the dot along the side (0.5 = centered): the
-        // orange operations dot sits above the centered hierarchy-side dot.
-        // The recorder canvas makes the port hit-testable at its exact dot.
-        let port_handle = |port: PortId,
-                           side: HandlePosition,
-                           ratio: f32,
-                           fill: Rgba,
-                           border: Rgba| {
+        let appearance = canvas_appearance();
+        let wire_width = scale(appearance.edge_stroke_width).max(1.0);
+        let structural_stub = WireStub {
+            color: appearance.theme.edge_structural,
+            width: wire_width,
+            dash: None,
+            round_cap: false,
+        };
+        let flow_stub = WireStub {
+            color: appearance.theme.edge_flow,
+            ..structural_stub
+        };
+        let reference_stub = WireStub {
+            color: appearance.theme.edge_reference,
+            ..structural_stub
+        };
+        let operation_stub = WireStub {
+            color: rgb(0xE67E22).into(),
+            width: wire_width,
+            dash: Some((scale(10.0), scale(5.0))),
+            round_cap: true,
+        };
+        let stub_for_edge = |edge: &Edge| {
+            if node_is_operation(graph, edge.target) {
+                operation_stub
+            } else {
+                match edge.kind {
+                    EdgeKind::Structural => structural_stub,
+                    EdgeKind::Reference => reference_stub,
+                    EdgeKind::Flow => flow_stub,
+                }
+            }
+        };
+        let authored_stubs = |port: PortId, outgoing: bool| {
+            graph
+                .graph()
+                .edges
+                .values()
+                .filter(|edge| {
+                    let endpoints_visible = [edge.source, edge.target].into_iter().all(|node| {
+                        graph
+                            .graph()
+                            .nodes
+                            .get(&node)
+                            .is_some_and(|node| !node.hidden)
+                    });
+                    let anchor = if outgoing {
+                        &edge.source_anchor
+                    } else {
+                        &edge.target_anchor
+                    };
+                    endpoints_visible
+                        && match anchor {
+                            EdgeAnchor::Port(id) => *id == port,
+                            _ => false,
+                        }
+                })
+                .map(|edge| stub_for_edge(edge))
+                .collect::<Vec<_>>()
+        };
+        let has_child_branch = !ctx.item.collapsed
+            && graph.graph().nodes.values().any(|candidate| {
+                candidate.branch_parent == Some(ctx.item.id) && !candidate.hidden
+            });
+        let derived_stubs = |side: HandlePosition| {
+            let connected = derived_branches
+                && match side {
+                    HandlePosition::Left => node.branch_parent.is_some_and(|parent| {
+                        graph
+                            .graph()
+                            .nodes
+                            .get(&parent)
+                            .is_some_and(|parent| !parent.hidden)
+                    }),
+                    HandlePosition::Right => has_child_branch,
+                    _ => false,
+                };
+            connected.then_some(structural_stub).into_iter().collect::<Vec<_>>()
+        };
+        // Edges are painted below cards. These short foreground segments join
+        // the frame-side route to the inset socket without making decorative
+        // hierarchy dots interactive.
+        let wire_stub = |side: HandlePosition, ratio: f32, style: WireStub| {
+            let padding = style.width.max(1.0);
+            let length = port_center_inset;
+            let left = match side {
+                HandlePosition::Left => -padding,
+                HandlePosition::Right => ctx.item.screen_size.width - length - padding,
+                _ => 0.0,
+            };
+            let top = port_center_y(ratio) - style.width / 2.0 - padding;
+            gpui_kit::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let cap = if style.round_cap {
+                        gpui_kit::LineCap::Round
+                    } else {
+                        gpui_kit::LineCap::Butt
+                    };
+                    let mut builder = gpui_kit::PathBuilder::default().with_style(
+                        gpui_kit::PathStyle::Stroke(gpui_kit::StrokeOptions {
+                            line_width: style.width,
+                            line_cap: cap,
+                            line_join: if style.round_cap {
+                                gpui_kit::LineJoin::Round
+                            } else {
+                                gpui_kit::LineJoin::Miter
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                    if let Some((on, off)) = style.dash {
+                        builder = builder.dash_array(&[px(on), px(off)]);
+                    }
+                    let y = bounds.origin.y + px(padding + style.width / 2.0);
+                    builder.move_to(gpui_kit::point(bounds.origin.x + px(padding), y));
+                    builder.line_to(gpui_kit::point(bounds.origin.x + px(padding + length), y));
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, style.color);
+                    }
+                },
+            )
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(length + 2.0 * padding))
+            .h(px(style.width + 2.0 * padding))
+        };
+        // `ratio` positions the dot along the side (0.5 = centered). The
+        // recorder canvas keeps a fixed hit box while the visible dot grows.
+        let port_handle = |port: PortId, side: HandlePosition, ratio: f32, fill: Rgba| {
             let recorder = ctx.clone();
             let handle = gpui_kit::canvas(
                 move |bounds, _, _| {
@@ -379,36 +528,81 @@ pub(crate) fn create_node_renderer(
                 },
                 |_, (), _, _| {},
             );
-            let top = px((ctx.item.screen_size.height - port_size) * ratio);
+            let top = px(port_center_y(ratio) - port_hit_size / 2.0);
             let handle = match side {
-                HandlePosition::Left => handle.absolute().left(px(port_size / 2.0)).top(top),
-                HandlePosition::Right => handle.absolute().right(px(port_size / 2.0)).top(top),
+                HandlePosition::Left => {
+                    handle.absolute().left(px(port_center_inset)).top(top)
+                }
+                HandlePosition::Right => {
+                    handle.absolute().right(px(port_center_inset)).top(top)
+                }
                 _ => handle.absolute(),
             }
-            .size(px(port_size));
-            div().child(handle).child(dot(side, ratio, fill, border))
+            .size(px(port_hit_size));
+            let hovered = ctx.is_port_hovered(port);
+            let dot_size = if hovered { port_size * 1.12 } else { port_size };
+            let dot_border = if hovered {
+                rgb(0xFFFFFF)
+            } else {
+                rgb(0x10141C)
+            };
+            let dot_border_width = if hovered { 1.4 } else { 1.0 };
+            let mut stubs = if (ratio - 0.5).abs() < f32::EPSILON {
+                derived_stubs(side)
+            } else {
+                Vec::new()
+            };
+            stubs.extend(authored_stubs(port, side == HandlePosition::Right));
+            div()
+                .child(handle)
+                .children(
+                    stubs
+                        .into_iter()
+                        .map(|style| wire_stub(side, ratio, style)),
+                )
+                .child(dot(
+                    side,
+                    ratio,
+                    fill,
+                    dot_size,
+                    dot_border,
+                    dot_border_width,
+                ))
         };
-        let hierarchy_dot = (rgb(0xE8F4EE), rgb(0x57B894));
-        let orange_dot = (rgb(0xE67E22), rgb(0xF5B041));
-        // Hierarchy-side dots on every node: they mark where the derived
-        // branch lines attach (side centers). File nodes carry no in/out
-        // ports, so their dots are pure decoration and dragging them moves
-        // the node instead of starting a wire; group nodes still own the
+        let operation_dot = operation_colors().1;
+        // Hierarchy-side dots use the node category's accent. File nodes carry
+        // no in/out ports, so these dots are pure decoration and dragging them
+        // moves the node instead of starting a wire; group nodes still own the
         // ports and record their bounds for hit-testing.
         let hierarchy_handle = |port: Option<PortId>, side: HandlePosition| match port {
-            Some(port) => port_handle(port, side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
-            None => dot(side, 0.5, hierarchy_dot.0, hierarchy_dot.1),
+            Some(port) => port_handle(port, side, 0.5, accent_color),
+            None => {
+                let stubs = derived_stubs(side);
+                div()
+                    .children(
+                        stubs
+                            .into_iter()
+                            .map(|style| wire_stub(side, 0.5, style)),
+                    )
+                    .child(dot(
+                        side,
+                        0.5,
+                        accent_color,
+                        port_size,
+                        rgb(0x10141C),
+                        1.0,
+                    ))
+            }
         };
         let is_operation = matches!(&node.data, NodeData::Operation { .. });
         let handles = if is_operation {
-            // Operation nodes carry a single connector: their input port,
-            // drawn orange at the middle of the left side where the incoming
-            // wire attaches. No white junction dots, no right-side connector.
+            // Operation nodes carry a single purple input connector at the
+            // middle of the left side. No junction dots or right connector.
             div()
                 .absolute()
                 .inset_0()
                 .children(input_port.map(|port| {
-                    port_handle(port, HandlePosition::Left, 0.5, orange_dot.0, orange_dot.1)
+                    port_handle(port, HandlePosition::Left, 0.5, operation_dot)
                 }))
         } else {
             div()
@@ -416,21 +610,20 @@ pub(crate) fn create_node_renderer(
                 .inset_0()
                 .child(hierarchy_handle(input_port, HandlePosition::Left))
                 .child(hierarchy_handle(output_port, HandlePosition::Right))
-                // Orange operations connector, above the hierarchy-side dot.
+                // Dedicated purple operations connector, above the centered
+                // hierarchy-side dot. Its outgoing wire keeps its old style.
                 .children(operation_port.map(|port| {
                     port_handle(
                         port,
                         HandlePosition::Right,
                         OPERATION_PORT_RATIO,
-                        orange_dot.0,
-                        orange_dot.1,
+                        operation_dot,
                     )
                 }))
         };
         div()
             .h(px(ctx.item.screen_size.height))
             .w(px(ctx.item.screen_size.width))
-            .overflow_hidden()
             .child(card)
             .child(handles)
             .into_any_element()
