@@ -1,15 +1,33 @@
-use crate::node_data::{NodeData, description, operation_colors, part_number};
+use crate::node_data::{NodeData, SolidWorksFileKind, description, operation_colors, part_number};
 use crate::editor::SwFlowEditor;
-use crate::workflow::{CanvasStore, INPUT_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY};
+use crate::workflow::{
+    CanvasStore, INPUT_PORT_KEY, OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
+};
 
-/// Vertical ratio along the node side for the purple operations dot: above
+/// Vertical ratio along the node side for the purple operations dot: below
 /// the centered hierarchy-side `out` dot, so the two connectors stay
-/// visually independent.
-const OPERATION_PORT_RATIO: f32 = 0.22;
+/// visually independent and the purple dot clears the title band (on the
+/// 90 px file cards there is no room between the band and the centered dot).
+pub(crate) const OPERATION_PORT_RATIO: f32 = 0.72;
+/// Vertical ratio along the left side for an operation node's input dot:
+/// below the title band, which ends ~31 px down on the 67 px operation
+/// cards, instead of overlapping its lower edge.
+pub(crate) const OPERATION_INPUT_RATIO: f32 = 0.65;
+/// Vertical ratio along the node side for the orange operations dot: below
+/// the purple one, near the bottom edge of the card.
+pub(crate) const OPERATION_ORANGE_PORT_RATIO: f32 = 0.92;
+/// Stroke width shared by every canvas link, hierarchy branches and
+/// operation wires alike.
+pub(crate) const WIRE_STROKE_WIDTH: f32 = 3.0;
 /// Visible socket diameter and horizontal center inset from the card frame.
 const PORT_VISIBLE_SIZE: f32 = 12.0;
 const PORT_HIT_SIZE: f32 = 14.0;
 const PORT_CENTER_INSET: f32 = 12.0;
+/// Horizontal padding of the body text rows. Together with the card frame's
+/// 6 px it starts text past the connector dots (12 px center inset + 6 px
+/// radius, plus hover growth) so body text never runs underneath a socket.
+/// The header title keeps the narrower padding.
+const BODY_ROW_PX: f32 = 16.0;
 use gpui_kit::base::{StyledExt, box_shadow};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::*;
@@ -25,15 +43,19 @@ struct WireStub {
 }
 
 pub(crate) fn canvas_appearance() -> CanvasAppearance {
+    // Parent-child hierarchy links wear the assembly node's accent green.
+    let mut theme = CanvasTheme::dark();
+    theme.edge_structural = SolidWorksFileKind::Assembly.colors().1.into();
     CanvasAppearance::default()
-        .with_theme(CanvasTheme::dark())
+        .with_theme(theme)
+        .with_edge_stroke_width(WIRE_STROKE_WIDTH)
         .with_chrome(CanvasChromeStyle::gpui_defaults().with_focus_rings([(0.0, 2.0); 2]))
 }
 
 /// Style resolver for the canvas wires: the links that arrive at an operation
-/// node are drawn as an orange dashed line, so operation wires stay visually
-/// distinct from the solid hierarchy branch lines. Every other wire keeps the
-/// default solid stroke.
+/// node are drawn as a dashed line in the operation node's accent purple, so
+/// operation wires stay visually distinct from the green hierarchy branch
+/// lines. Every other wire keeps the default solid stroke.
 pub(crate) fn edge_style(
     store: &Entity<CanvasStore>,
     target: &EdgeStyleTarget,
@@ -41,10 +63,10 @@ pub(crate) fn edge_style(
 ) -> jellyflow_gpui_kit::EdgeStyle {
     if let EdgeStyleTarget::Edge { target: node, .. } = target {
         if node_is_operation(store.read(cx), *node) {
-            // Keep the established orange dashed wire independent from the
-            // purple operation-card and connector palette.
+            // Dashed wire in the operation node's accent purple, independent
+            // from the green hierarchy branch lines.
             return jellyflow_gpui_kit::EdgeStyle::new()
-                .with_color(rgb(0xE67E22).into())
+                .with_color(operation_colors().1.into())
                 .with_dash(10., 5.0)
                 .with_cap(StrokeCap::Round);
         }
@@ -118,6 +140,12 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             .values()
             .find(|port| port.node == ctx.item.id && port.key == OPERATION_PORT_KEY)
             .map(|port| port.id);
+        let orange_operation_port = graph
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == ctx.item.id && port.key == OPERATION_ORANGE_PORT_KEY)
+            .map(|port| port.id);
 
         // Jellyflow shader-demo card: dark outer surface, colored header,
         // fine border and a soft drop shadow. Selection and hover keep the
@@ -157,9 +185,11 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .text_color(rgb(0xECEFF4))
         };
         // Splitting the horizontal padding between the frame (6 px) and the
-        // header/body rows (6 px) keeps every text at its former x position.
-        // The header has no extra vertical padding, so fixed-height cards keep
-        // their former text rhythm and cannot clip their lowest row.
+        // header (6 px) keeps the title at its former x position. Body rows
+        // use BODY_ROW_PX instead, so their text starts past the connector
+        // dots instead of colliding with them. The header has no extra
+        // vertical padding, so fixed-height cards keep their former text
+        // rhythm and cannot clip their lowest row.
         let header = |title: String, font_size: f32| {
             div()
                 .w_full()
@@ -188,7 +218,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     .child(
                         div()
                             .w_full()
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .overflow_hidden()
                             .text_size(px(font(11.0)))
                             .text_color(rgb(0xCED8E8))
@@ -197,7 +227,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     )
                     .child(
                         div()
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .text_size(px(font(10.0)))
                             .text_color(rgb(0xCED8E8))
                             .child(kind),
@@ -230,7 +260,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     .child(
                         div()
                             .w_full()
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .overflow_hidden()
                             .text_size(px(font(11.0)))
                             .text_color(rgb(0xCED8E8))
@@ -243,7 +273,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                             .items_center()
                             .justify_between()
                             .gap(px(scale(6.0)))
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .text_color(rgb(0xCED8E8))
                             .child(
                                 div().text_size(px(font(10.0))).child(
@@ -273,7 +303,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     // quantity badge, whose taller row adds to the overflow.
                     .children((*suppressed || *hidden).then(|| {
                         div()
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .text_size(px(font(10.0)))
                             .text_color(rgb(0xF2D38A))
                             .child(if *suppressed {
@@ -322,7 +352,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                             .items_center()
                             .justify_between()
                             .gap(px(scale(6.0)))
-                            .px(px(scale(6.0)))
+                            .px(px(scale(BODY_ROW_PX)))
                             .text_color(rgb(0xCED8E8))
                             .child(div().text_size(px(font(11.0))).child(kind))
                             .children(running_stage.map(|stage| {
@@ -407,7 +437,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             ..structural_stub
         };
         let operation_stub = WireStub {
-            color: rgb(0xE67E22).into(),
+            color: operation_colors().1.into(),
             width: wire_width,
             dash: Some((scale(10.0), scale(5.0))),
             round_cap: true,
@@ -570,6 +600,8 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 ))
         };
         let operation_dot = operation_colors().1;
+        // Orange of the second operations connector, below the purple dot.
+        let orange_dot = rgb(0xE67E22);
         // Hierarchy-side dots use the node category's accent. File nodes carry
         // no in/out ports, so these dots are pure decoration and dragging them
         // moves the node instead of starting a wire; group nodes still own the
@@ -596,13 +628,14 @@ pub(crate) fn create_node_renderer_with_derived_branches(
         };
         let is_operation = matches!(&node.data, NodeData::Operation { .. });
         let handles = if is_operation {
-            // Operation nodes carry a single purple input connector at the
-            // middle of the left side. No junction dots or right connector.
+            // Operation nodes carry a single purple input connector on the
+            // left side, below the title band. No junction dots or right
+            // connector.
             div()
                 .absolute()
                 .inset_0()
                 .children(input_port.map(|port| {
-                    port_handle(port, HandlePosition::Left, 0.5, operation_dot)
+                    port_handle(port, HandlePosition::Left, OPERATION_INPUT_RATIO, operation_dot)
                 }))
         } else {
             div()
@@ -610,7 +643,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .inset_0()
                 .child(hierarchy_handle(input_port, HandlePosition::Left))
                 .child(hierarchy_handle(output_port, HandlePosition::Right))
-                // Dedicated purple operations connector, above the centered
+                // Dedicated purple operations connector, below the centered
                 // hierarchy-side dot. Its outgoing wire keeps its old style.
                 .children(operation_port.map(|port| {
                     port_handle(
@@ -618,6 +651,16 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                         HandlePosition::Right,
                         OPERATION_PORT_RATIO,
                         operation_dot,
+                    )
+                }))
+                // Second operations connector: the orange dot below the
+                // purple one, opening the same operation menu.
+                .children(orange_operation_port.map(|port| {
+                    port_handle(
+                        port,
+                        HandlePosition::Right,
+                        OPERATION_ORANGE_PORT_RATIO,
+                        orange_dot,
                     )
                 }))
         };

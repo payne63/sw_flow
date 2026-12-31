@@ -6,31 +6,73 @@ pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
 pub(crate) const INPUT_PORT_KEY: &str = "in";
 pub(crate) const OUTPUT_PORT_KEY: &str = "out";
-/// Dedicated operations connector: the purple dot above the hierarchy-side
+/// Dedicated operations connector: the purple dot below the hierarchy-side
 /// `out` dot. Only a wire dragged from this port opens the operation menu,
 /// so adding operations stays independent from the hierarchy connector.
 pub(crate) const OPERATION_PORT_KEY: &str = "op";
+/// Second operations connector: the orange dot below the purple one. A wire
+/// dragged from it opens the same operation menu as the purple port.
+pub(crate) const OPERATION_ORANGE_PORT_KEY: &str = "op_orange";
 
-pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
+/// True for the port keys that open the operation menu when a wire is
+/// dropped from them: the purple and the orange operations connectors.
+pub(crate) fn is_operation_port_key(key: &str) -> bool {
+    key == OPERATION_PORT_KEY || key == OPERATION_ORANGE_PORT_KEY
+}
+
+pub(crate) fn workflow_ports(node: NodeId) -> [Port; 4] {
     [
         Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
         Port::new(node, OUTPUT_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
         Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
+        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+            .with_side(HandlePosition::Right),
     ]
 }
 
-/// Ports of a file node (imported part or assembly, BOM component): only the
-/// purple operations connector. The hierarchy-side dots stay on the card as
-/// pure decoration — the derived branch lines attach at side centers, not at
-/// ports — so dragging them moves the node instead of starting a wire.
-/// Operation and group nodes keep the full [`workflow_ports`] set.
-pub(crate) fn file_node_ports(node: NodeId) -> [Port; 1] {
-    [Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right)]
+/// Ports of a file node (imported part or assembly, BOM component): the
+/// purple and orange operations connectors. The hierarchy-side dots stay on
+/// the card as pure decoration — the derived branch lines attach at side
+/// centers, not at ports — so dragging them moves the node instead of
+/// starting a wire. Operation and group nodes keep the full [`workflow_ports`]
+/// set.
+pub(crate) fn file_node_ports(node: NodeId) -> [Port; 2] {
+    [
+        Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
+        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+            .with_side(HandlePosition::Right),
+    ]
+}
+
+/// Adds the orange operations port to every node that carries the purple one
+/// but not the orange one yet. Save files written before the orange
+/// connector existed would load without it otherwise.
+pub(crate) fn ensure_orange_operation_ports(graph: &mut Graph<NodeData, (), ()>) {
+    let missing: Vec<NodeId> = graph
+        .nodes
+        .keys()
+        .filter(|node| {
+            let mut has_purple = false;
+            let mut has_orange = false;
+            for port in graph.ports.values().filter(|port| port.node == **node) {
+                has_purple |= port.key == OPERATION_PORT_KEY;
+                has_orange |= port.key == OPERATION_ORANGE_PORT_KEY;
+            }
+            has_purple && !has_orange
+        })
+        .copied()
+        .collect();
+    for node in missing {
+        graph.add_port(
+            Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+                .with_side(HandlePosition::Right),
+        );
+    }
 }
 
 /// Ports of an operation node: a single input connector on the left, drawn
-/// purple at mid-height, where the incoming wire from the source node
-/// attaches. No white junction dots, no right-side connector.
+/// purple below the title band, where the incoming wire from the source
+/// node attaches. No white junction dots, no right-side connector.
 pub(crate) fn operation_node_ports(node: NodeId) -> [Port; 1] {
     [Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left)]
 }

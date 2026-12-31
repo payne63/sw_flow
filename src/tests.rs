@@ -8,13 +8,13 @@ use crate::node_data::{
 };
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
-    canvas_appearance, create_node_renderer, create_node_renderer_with_derived_branches, edge_style,
-    node_is_operation,
+    OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO, canvas_appearance,
+    create_node_renderer, create_node_renderer_with_derived_branches, edge_style, node_is_operation,
 };
 use crate::workflow::{
     branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
     BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_PORT_KEY,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
@@ -405,6 +405,8 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
     let store = cx.new(|_| store);
 
     cx.update(|cx| {
+        // Every link, operation wires included, shares the same 3 px stroke.
+        assert_eq!(canvas_appearance().edge_stroke_width, 3.0);
         let target = |source, target| jellyflow::EdgeStyleTarget::Edge {
             view_edge: jellyflow::ViewEdgeId::Authored(jellyflow::EdgeId::from_u64(1)),
             source,
@@ -422,10 +424,7 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
             emphasis: jellyflow::NodeEmphasis::Normal,
         };
         let operation_style = edge_style(&store, &target(part, operation), cx);
-        assert_eq!(
-            operation_style.color,
-            Some(gpui_kit::rgb(0xE67E22).into())
-        );
+        assert_eq!(operation_style.color, Some(operation_colors().1.into()));
         assert_eq!(operation_style.dash, Some(Some((10.0, 5.0))));
         assert_eq!(operation_style.cap, Some(jellyflow::StrokeCap::Round));
 
@@ -585,10 +584,11 @@ fn operation_node_visuals_cover_card_ports_hover_selection_and_shadow(
             .iter()
             .any(|center| (center.0 - target.0).abs() < 3.0 && (center.1 - target.1).abs() < 3.0)
     };
-    // Single connector: middle of the left side, drawn purple.
+    // Single connector: left side below the title band, drawn purple.
     let left_middle = (
         rect.origin.x + port_center_inset,
-        rect.origin.y + (rect.size.height - port_ratio_track) * 0.5 + port_ratio_track / 2.0,
+        rect.origin.y + (rect.size.height - port_ratio_track) * OPERATION_INPUT_RATIO
+            + port_ratio_track / 2.0,
     );
     assert!(
         near(left_middle),
@@ -2340,7 +2340,7 @@ fn search_nodes_matches_tole_label_with_and_without_accent() {
 }
 
 #[test]
-fn file_nodes_carry_only_the_operations_port() {
+fn file_nodes_carry_only_the_operations_ports() {
     let mut store = CanvasStore::new(Graph::new());
     let input = store
         .add_node_with_ports(
@@ -2353,14 +2353,16 @@ fn file_nodes_carry_only_the_operations_port() {
         )
         .unwrap();
     let input_ports: Vec<_> = store.graph().node_ports(input).collect();
-    assert_eq!(input_ports.len(), 1);
-    assert!(input_ports.iter().any(|port| {
-        port.key == OPERATION_PORT_KEY
-            && port.direction == PortDirection::Out
-            && port.side == Some(HandlePosition::Right)
-    }));
+    assert_eq!(input_ports.len(), 2);
+    for key in [OPERATION_PORT_KEY, OPERATION_ORANGE_PORT_KEY] {
+        assert!(input_ports.iter().any(|port| {
+            port.key == key
+                && port.direction == PortDirection::Out
+                && port.side == Some(HandlePosition::Right)
+        }));
+    }
 
-    // BOM components created from an assembly walk get the same single port.
+    // BOM components created from an assembly walk get the same two ports.
     let assembly_node = store
         .add_node_with_ports(
             Node::new(
@@ -2386,8 +2388,13 @@ fn file_nodes_carry_only_the_operations_port() {
         .filter(|node| matches!(node.data, NodeData::BomComponent { .. }))
         .flat_map(|node| store.graph().node_ports(node.id))
         .collect();
-    assert_eq!(bom_ports.len(), 1);
-    assert_eq!(bom_ports[0].key, OPERATION_PORT_KEY);
+    assert_eq!(bom_ports.len(), 2);
+    assert!(bom_ports.iter().any(|port| port.key == OPERATION_PORT_KEY));
+    assert!(
+        bom_ports
+            .iter()
+            .any(|port| port.key == OPERATION_ORANGE_PORT_KEY)
+    );
 }
 
 #[gpui_kit::test]
@@ -2458,13 +2465,16 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
     };
     // Node spans x 100..320, y 100..(100 + BOM_NODE_HEIGHT) at zoom 1. The
     // hierarchy dots sit at the vertical center of each side, the purple
-    // operations dot above the right one (ratio 0.22 of the side height).
+    // operations dot below the right one (OPERATION_PORT_RATIO of the side
+    // height) and the orange one below the purple (OPERATION_ORANGE_PORT_RATIO).
     let node_top = 100.0;
     let middle_y = node_top + BOM_NODE_HEIGHT / 2.0;
-    let purple_y = node_top + (BOM_NODE_HEIGHT - 10.0) * 0.22 + 5.0;
+    let purple_y = node_top + (BOM_NODE_HEIGHT - 10.0) * OPERATION_PORT_RATIO + 5.0;
+    let orange_y = node_top + (BOM_NODE_HEIGHT - 10.0) * OPERATION_ORANGE_PORT_RATIO + 5.0;
     assert!(has_dot_near(112.0, middle_y), "left hierarchy dot painted");
     assert!(has_dot_near(308.0, middle_y), "right hierarchy dot painted");
     assert!(has_dot_near(308.0, purple_y), "purple operations dot painted");
+    assert!(has_dot_near(308.0, orange_y), "orange operations dot painted");
 }
 
 #[gpui_kit::test]
@@ -2728,27 +2738,30 @@ fn operation_wire_anchors_and_stubs_follow_inset_ports(cx: &mut gpui_kit::TestAp
         endpoints.source.point,
         CanvasPoint::new(
             100.0 + SOLIDWORKS_NODE_WIDTH - 12.0,
-            200.0 + (SOLIDWORKS_NODE_HEIGHT - 10.0) * 0.22 + 5.0,
+            200.0 + (SOLIDWORKS_NODE_HEIGHT - 10.0) * OPERATION_PORT_RATIO + 5.0,
         ),
         "source operation anchor",
     );
     assert_point(
         endpoints.target.point,
-        CanvasPoint::new(450.0 + 12.0, 200.0 + OPERATION_NODE_HEIGHT / 2.0),
+        CanvasPoint::new(
+            450.0 + 12.0,
+            200.0 + (OPERATION_NODE_HEIGHT - 10.0) * OPERATION_INPUT_RATIO + 5.0,
+        ),
         "target operation anchor",
     );
 
     let path_paints = ui.update(painted_path_colors);
-    let orange = gpui_kit::rgb(0xE67E22).into();
+    let purple = operation_colors().1.into();
     let rects = rects.borrow();
     let source_rect = rects[&source];
     let source_y = source_rect.origin.y
-        + (source_rect.size.height - 10.0) * 0.22
+        + (source_rect.size.height - 10.0) * OPERATION_PORT_RATIO
         + 5.0;
     assert!(
         has_horizontal_stub(
             &path_paints,
-            orange,
+            purple,
             source_rect.origin.x + source_rect.size.width - 12.0,
             source_rect.origin.x + source_rect.size.width,
             source_y,
@@ -2757,11 +2770,13 @@ fn operation_wire_anchors_and_stubs_follow_inset_ports(cx: &mut gpui_kit::TestAp
         "source operation stub missing: {path_paints:?}"
     );
     let target_rect = rects[&target];
-    let target_y = target_rect.origin.y + target_rect.size.height / 2.0;
+    let target_y = target_rect.origin.y
+        + (target_rect.size.height - 10.0) * OPERATION_INPUT_RATIO
+        + 5.0;
     assert!(
         has_horizontal_stub(
             &path_paints,
-            orange,
+            purple,
             target_rect.origin.x,
             target_rect.origin.x + 12.0,
             target_y,

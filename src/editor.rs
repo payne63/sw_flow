@@ -9,9 +9,10 @@ use crate::renderer::{
     canvas_appearance, create_node_renderer_with_derived_branches, edge_style,
 };
 use crate::workflow::{
-    branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
-    BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT,
-    OPERATION_NODE_WIDTH, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    branch_lineage, ensure_orange_operation_ports, file_node_ports, is_operation_port_key,
+    operation_node_ports, sheet_metal_paths_under, workflow_ports, BOM_HORIZONTAL_GAP,
+    BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
+    OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -301,7 +302,7 @@ impl SwFlowEditor {
             )
                 .with_profile(canvas_profile)
                 .with_appearance(canvas_appearance())
-                // Wires arriving at an operation node are drawn dotted.
+                // Wires arriving at an operation node are drawn dashed purple.
                 .with_edge_style_resolver(edge_style_resolver(edge_style))
                 .with_selection_overlay_renderer(selection_overlay_renderer(
                     move |store: &Entity<CanvasStore>,
@@ -597,17 +598,15 @@ impl SwFlowEditor {
             return;
         }
 
-        // Only the purple operations port opens the operation menu: a wire
-        // dragged from the hierarchy-side `out` dot or anywhere else keeps
-        // doing nothing, so the two connectors stay independent.
+        // Only the operations ports (purple and orange) open the operation
+        // menu: a wire dragged from the hierarchy-side `out` dot or anywhere
+        // else keeps doing nothing, so the connectors stay independent.
         let from_operation_port = {
             let store = self.entity_graph_store.read(cx);
             match drop.from.anchor {
-                EdgeAnchor::Port(port_id) => store
-                    .graph()
-                    .ports
-                    .values()
-                    .any(|port| port.id == port_id && port.key == OPERATION_PORT_KEY),
+                EdgeAnchor::Port(port_id) => store.graph().ports.values().any(|port| {
+                    port.id == port_id && is_operation_port_key(&port.key)
+                }),
                 _ => false,
             }
         };
@@ -1008,8 +1007,12 @@ impl SwFlowEditor {
         cx: &mut Context<Self>,
     ) {
         let view = saved.view().cloned();
+        let mut graph = saved.into_graph();
+        // Save files written before the orange connector existed carry no
+        // orange port; add it so loaded nodes show both operations dots.
+        ensure_orange_operation_ports(&mut graph);
         let result = self.entity_graph_store.update(cx, |store, cx| {
-            let result = store.replace_graph(saved.into_graph());
+            let result = store.replace_graph(graph);
             cx.notify();
             cx.refresh_windows();
             result
