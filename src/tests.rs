@@ -1,5 +1,7 @@
 use crate::bom::add_bom_nodes;
-use crate::editor::{SwFlowEditor, format_measure, search_nodes, show_message_dialog};
+use crate::editor::{
+    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, search_nodes, show_message_dialog,
+};
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
@@ -1123,6 +1125,20 @@ fn deleting_a_node_removes_its_whole_lineage_in_one_undoable_step() {
     assert!(store.can_redo());
     assert!(store.redo());
     assert_eq!(store.graph().nodes.len(), 1);
+}
+
+#[test]
+fn document_picker_filter_matches_supported_solidworks_files() {
+    assert_eq!(SOLIDWORKS_DOCUMENT_EXTENSIONS.len(), 3);
+    for (extension, expected_kind) in [
+        ("sldprt", SolidWorksFileKind::Part),
+        ("sldasm", SolidWorksFileKind::Assembly),
+        ("slddrw", SolidWorksFileKind::Drawing),
+    ] {
+        assert!(SOLIDWORKS_DOCUMENT_EXTENSIONS.contains(&extension));
+        let path = PathBuf::from(format!("document.{extension}"));
+        assert_eq!(SolidWorksFileKind::from_path(&path), Some(expected_kind));
+    }
 }
 
 #[test]

@@ -22,12 +22,17 @@ use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
+use rfd::AsyncFileDialog;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Extensions offered by the "Ouvrir un document…" native file picker.
+/// Keep this list aligned with `SolidWorksFileKind::from_path`.
+pub(crate) const SOLIDWORKS_DOCUMENT_EXTENSIONS: &[&str] = &["sldprt", "sldasm", "slddrw"];
 
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = sw_flow, no_json, no_register)]
@@ -814,20 +819,27 @@ impl SwFlowEditor {
         window.focus(&focus, cx);
     }
 
-    /// The "Ouvrir un document…" strip button: the platform file picker relays
-    /// the chosen paths asynchronously, then each file goes through the same
-    /// import path as a drag & drop.
+    /// The "Ouvrir un document…" strip button: the native file picker only
+    /// offers supported SolidWorks documents and relays the chosen paths
+    /// asynchronously, then each file goes through the same import path as a
+    /// drag & drop.
     fn open_document(&mut self, _: &OpenDocument, _window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Ouvrir un document SolidWorks".into()),
-        });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
+            let paths = AsyncFileDialog::new()
+                .set_title("Ouvrir un document SolidWorks")
+                .add_filter(
+                    "Documents SolidWorks (*.sldprt; *.sldasm; *.slddrw)",
+                    SOLIDWORKS_DOCUMENT_EXTENSIONS,
+                )
+                .pick_files()
+                .await;
+            let Some(paths) = paths else {
                 return;
             };
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| {
                     for (index, path) in paths.into_iter().enumerate() {
