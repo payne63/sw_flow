@@ -358,6 +358,38 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                             })
                     }))
             }
+            // Plan node attached by the Plans operation: the drawing file's
+            // name in the yellow header, its folder as subtitle.
+            NodeData::Plan { path } => {
+                let title = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Plan")
+                    .to_owned();
+                let subtitle = path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                card_frame(7.0, 4.0)
+                    .child(header(title, 14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(scale(BODY_ROW_PX)))
+                            .overflow_hidden()
+                            .text_size(px(font(11.0)))
+                            .text_color(rgb(0xCED8E8))
+                            .truncate()
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .px(px(scale(BODY_ROW_PX)))
+                            .text_size(px(font(10.0)))
+                            .text_color(rgb(0xCED8E8))
+                            .child("Plan"),
+                    )
+            }
             NodeData::Operation { .. } => {
                 // "Process" launches the operation's action on its source
                 // files. ctx.nodrag keeps the press on the button instead of

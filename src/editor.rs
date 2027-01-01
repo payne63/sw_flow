@@ -2,18 +2,19 @@ use crate::bom::add_bom_nodes;
 use crate::flatlist::{collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
-    DxfCreationOutcome, StepCreationOutcome, run_dxf_creation, run_step_creation,
+    DxfCreationOutcome, StepCreationOutcome, find_plan_files, run_dxf_creation, run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{
     canvas_appearance, create_node_renderer_with_derived_branches, edge_style,
 };
 use crate::workflow::{
-    assembly_node_ports, branch_lineage, file_node_ports, free_import_position,
-    is_operation_port_key, migrate_operation_ports, operation_node_ports, operation_scope,
-    sheet_metal_paths_under, sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP,
-    BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
-    OPERATION_ORANGE_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    assembly_node_ports, branch_lineage, collision_obstacles, downward_shift_to_clear,
+    file_node_ports, free_import_position, is_operation_port_key, migrate_operation_ports,
+    operation_node_ports, operation_scope, sheet_metal_paths_under, sync_group_memberships,
+    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
+    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
+    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -1210,6 +1211,9 @@ impl SwFlowEditor {
             Some(OperationKind::FlatListCreation) => {
                 self.process_flat_parts_list(node, window, cx);
             }
+            Some(OperationKind::Plans) => {
+                self.process_plans(node, &source_paths, window, cx);
+            }
             _ => show_message_dialog(
                 window,
                 cx,
@@ -1547,6 +1551,142 @@ impl SwFlowEditor {
         cx.notify();
     }
 
+    /// Run the Plans operation: search the drawings (.slddrw) sharing each
+    /// source file's name in the same directory, attach the found plans as
+    /// child nodes of the operation node, and confirm what was found.
+    fn process_plans(
+        &mut self,
+        node: NodeId,
+        source_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One search per source file, deduplicated case-insensitively so two
+        // sources cannot attach the same drawing twice.
+        let mut seen = HashSet::new();
+        let mut found: Vec<PathBuf> = Vec::new();
+        for path in source_paths {
+            for plan in find_plan_files(path) {
+                if seen.insert(plan.to_string_lossy().to_lowercase()) {
+                    found.push(plan);
+                }
+            }
+        }
+        if found.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Plans",
+                vec![
+                    "Aucun plan (.slddrw) portant le même nom qu'un fichier source de cette opération."
+                        .to_owned(),
+                ],
+            );
+            return;
+        }
+        // Skip the plans already attached to this operation: clicking
+        // Process again must not duplicate them.
+        let already_attached: HashSet<String> = {
+            let store = self.entity_graph_store.read(cx);
+            store
+                .graph()
+                .nodes
+                .values()
+                .filter(|candidate| candidate.branch_parent == Some(node))
+                .filter_map(|candidate| match &candidate.data {
+                    NodeData::Plan { path } => Some(path.to_string_lossy().to_lowercase()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let plans: Vec<PathBuf> = found
+            .into_iter()
+            .filter(|path| !already_attached.contains(&path.to_string_lossy().to_lowercase()))
+            .collect();
+        if plans.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Plans",
+                vec!["Les plans trouvés sont déjà rattachés à cette opération.".to_owned()],
+            );
+            return;
+        }
+        self.attach_plan_nodes(node, &plans, cx);
+        let mut lines = vec![format!(
+            "{} plan(s) trouvé(s), rattaché(s) comme enfant(s) du nœud de l'opération :",
+            plans.len()
+        )];
+        lines.extend(plans.iter().map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        }));
+        show_message_dialog(window, cx, "Plans", lines);
+    }
+
+    /// Attach found plan files as branch children of the operation node: a
+    /// column of plan cards to its right, shifted down as a block when it
+    /// would collide with existing nodes. One undoable transaction.
+    fn attach_plan_nodes(&mut self, operation: NodeId, plans: &[PathBuf], cx: &mut Context<Self>) {
+        // Read the placement inputs before the transaction borrows the store.
+        let placement = {
+            let store = self.entity_graph_store.read(cx);
+            store.graph().nodes.get(&operation).map(|node| {
+                (
+                    CanvasPoint::new(
+                        node.pos.x + OPERATION_NODE_WIDTH + BOM_HORIZONTAL_GAP,
+                        node.pos.y,
+                    ),
+                    collision_obstacles(store),
+                )
+            })
+        };
+        let Some((origin, obstacles)) = placement else {
+            return;
+        };
+        let result = self.entity_graph_store.update(cx, |store, cx| {
+            let result = store.transaction(|transaction| {
+                let column_height = plans.len() as f32 * SOLIDWORKS_NODE_HEIGHT
+                    + plans.len().saturating_sub(1) as f32 * BOM_VERTICAL_GAP;
+                let shift = downward_shift_to_clear(
+                    (origin.x, origin.y, SOLIDWORKS_NODE_WIDTH, column_height),
+                    &obstacles,
+                    BOM_VERTICAL_GAP,
+                );
+                for (index, path) in plans.iter().enumerate() {
+                    let position = CanvasPoint::new(
+                        origin.x,
+                        origin.y
+                            + shift
+                            + index as f32 * (SOLIDWORKS_NODE_HEIGHT + BOM_VERTICAL_GAP),
+                    );
+                    let plan = Node::new("plan", position, NodeData::Plan { path: path.clone() })
+                        .with_fixed_size(CanvasSize::new(
+                            SOLIDWORKS_NODE_WIDTH,
+                            SOLIDWORKS_NODE_HEIGHT,
+                        ))
+                        .with_branch_parent(operation, index as i64)
+                        .with_branch_connector(
+                            BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()),
+                        );
+                    transaction.add_node_with_ports(plan, file_node_ports(NodeId::new()))?;
+                }
+                Ok(())
+            });
+            if result.is_ok() {
+                // App-driven mutation: keep group titles and memberships in
+                // sync, like the import and delete paths do.
+                sync_group_memberships(store);
+            }
+            cx.notify();
+            result
+        });
+        if let Err(error) = result {
+            eprintln!("Impossible de rattacher les plans : {error}");
+        }
+    }
+
     fn on_file_dropped(
         &mut self,
         paths: &ExternalPaths,
@@ -1739,7 +1879,7 @@ fn selection_bar(
                 sheet_metal,
                 ..
             } => Some((properties.clone(), sheet_metal.clone())),
-            NodeData::Operation { .. } | NodeData::Group { .. } => None,
+            NodeData::Operation { .. } | NodeData::Group { .. } | NodeData::Plan { .. } => None,
         })
     } else {
         None

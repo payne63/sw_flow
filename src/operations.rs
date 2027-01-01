@@ -1,5 +1,6 @@
 //! Execution of operation-node actions against SolidWorks through the
-//! `solidworks-automation` COM crate.
+//! `solidworks-automation` COM crate, plus the pure filesystem searches the
+//! operations rely on (plan lookup).
 //!
 //! COM objects are bound to the thread that created them, so each operation
 //! runs as one synchronous block on a single worker thread: initialize a
@@ -7,7 +8,40 @@
 //! down, and drop everything before the thread returns. No COM object ever
 //! crosses a thread boundary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Search the drawings (`.slddrw`) sharing the source file's name in the same
+/// directory, compared case-insensitively on both the stem and the extension.
+/// Returns every match sorted by path; empty when the directory cannot be
+/// read, the source has no parent or stem, or nothing matches.
+pub(crate) fn find_plan_files(source_path: &Path) -> Vec<PathBuf> {
+    let Some(directory) = source_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = source_path.file_stem().and_then(|stem| stem.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut plans: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("slddrw"))
+                && path
+                    .file_stem()
+                    .and_then(|candidate| candidate.to_str())
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(stem))
+        })
+        .collect();
+    plans.sort();
+    plans
+}
 
 /// Outcome of a flat-pattern DXF creation.
 #[derive(Debug)]

@@ -8,6 +8,7 @@ use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors,
 };
+use crate::operations::find_plan_files;
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
     OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO,
@@ -3588,7 +3589,7 @@ fn sheet_metal_paths_under_includes_a_sheet_metal_part_source() {
 }
 
 #[gpui_kit::test]
-fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::TestAppContext) {
+fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAppContext) {
     cx.update(gpui_kit::init);
     let editor = Rc::new(RefCell::new(None));
     let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
@@ -3604,7 +3605,7 @@ fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::Test
     let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
     ui.refresh().unwrap();
 
-    // A Plans operation node: its action is not implemented yet.
+    // A PDF operation node: its action is not implemented yet.
     let operation = ui.update(|_window, cx| {
         let store = {
             let editor = editor.read(cx);
@@ -3618,7 +3619,7 @@ fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::Test
                         CanvasPoint::new(100.0, 100.0),
                         NodeData::Operation {
                             include_children: false,
-                            label: "Plans".to_owned(),
+                            label: OperationKind::Pdf.label().to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
                         },
                     )
@@ -3672,6 +3673,185 @@ fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::Test
         let store = editor.read(cx).entity_graph_store.read(cx);
         assert!(store.graph().nodes.contains_key(&operation));
     });
+}
+
+/// The plan search picks the `.slddrw` files sharing the source file's stem
+/// in the same directory, case-insensitively, and nothing else.
+#[test]
+fn find_plan_files_matches_same_stem_drawings_case_insensitively() {
+    let directory =
+        std::env::temp_dir().join(format!("sw_flow_plans_search_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("Piece.SLDPRT"), b"part").unwrap();
+    std::fs::write(directory.join("piece.SLDDRW"), b"drawing").unwrap();
+    std::fs::write(directory.join("Piece.dxf"), b"dxf").unwrap();
+    std::fs::write(directory.join("Other.SLDDRW"), b"other").unwrap();
+    // A drawing in a subdirectory must not be picked up.
+    std::fs::create_dir_all(directory.join("sub")).unwrap();
+    std::fs::write(directory.join("sub").join("Piece.SLDDRW"), b"nested").unwrap();
+
+    let plans = find_plan_files(&directory.join("Piece.SLDPRT"));
+    assert_eq!(plans, vec![directory.join("piece.SLDDRW")]);
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The plan search returns nothing when no drawing matches or the source
+/// directory cannot be read.
+#[test]
+fn find_plan_files_returns_empty_without_matching_drawing() {
+    let directory = std::env::temp_dir().join(format!("sw_flow_plans_none_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("piece.SLDPRT"), b"part").unwrap();
+    std::fs::write(directory.join("piece.SLDASM"), b"assembly").unwrap();
+
+    assert!(find_plan_files(&directory.join("piece.SLDPRT")).is_empty());
+    assert!(
+        find_plan_files(&directory.join("missing").join("piece.SLDPRT")).is_empty(),
+        "an unreadable directory yields no plans"
+    );
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[gpui_kit::test]
+fn plans_operation_attaches_found_plans_as_child_nodes(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let directory =
+        std::env::temp_dir().join(format!("sw_flow_plans_attach_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let part_path = directory.join("piece.SLDPRT");
+    let plan_path = directory.join("piece.SLDDRW");
+    std::fs::write(&part_path, b"part").unwrap();
+    std::fs::write(&plan_path, b"drawing").unwrap();
+
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    // A Plans operation node whose source is the temporary part file.
+    let operation = ui.update(|_window, cx| {
+        let store = {
+            let editor = editor.read(cx);
+            editor.entity_graph_store.clone()
+        };
+        store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            include_children: false,
+                            label: OperationKind::Plans.label().to_owned(),
+                            source_paths: vec![part_path.clone()],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    // The Process button is painted on the operation card; click it.
+    let position = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some("Process"))
+                .expect("Process button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+
+    // The found plan is attached as a branch child of the operation node, in
+    // the column to its right, with its purple operations connector.
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        let plans: Vec<&Node<NodeData>> = graph
+            .nodes
+            .values()
+            .filter(|node| matches!(node.data, NodeData::Plan { .. }))
+            .collect();
+        assert_eq!(plans.len(), 1, "exactly one plan node is attached");
+        let plan = plans[0];
+        match &plan.data {
+            NodeData::Plan { path } => assert_eq!(path, &plan_path),
+            _ => unreachable!(),
+        }
+        assert_eq!(plan.branch_parent, Some(operation));
+        assert_eq!(
+            plan.pos,
+            CanvasPoint::new(100.0 + OPERATION_NODE_WIDTH + BOM_HORIZONTAL_GAP, 100.0)
+        );
+        assert!(
+            graph
+                .ports
+                .values()
+                .any(|port| port.node == plan.id && port.key == OPERATION_PORT_KEY),
+            "the plan node carries the purple operations connector"
+        );
+    });
+
+    // The confirmation dialog opens.
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(dialog_open, "the confirmation dialog opens");
+
+    // Running Process again must not duplicate the plan node.
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.process_operation(operation, window, cx);
+        });
+    });
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let count = store
+            .graph()
+            .nodes
+            .values()
+            .filter(|node| matches!(node.data, NodeData::Plan { .. }))
+            .count();
+        assert_eq!(count, 1, "re-running Process does not duplicate the plan");
+    });
+
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 /// A BOM part node with a reference and designation.

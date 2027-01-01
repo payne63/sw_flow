@@ -24,8 +24,8 @@ pub(crate) fn is_operation_port_key(key: &str) -> bool {
 }
 
 /// Operation ports a node type carries: assemblies have both connectors
-/// (purple for the node alone, orange for the node and its children), parts
-/// and drawings purple only, groups orange only.
+/// (purple for the node alone, orange for the node and its children), parts,
+/// drawings and plans purple only, groups orange only.
 fn desired_operation_ports(data: &NodeData) -> (bool, bool) {
     match data {
         NodeData::SolidWorksInput { file_kind, .. } => (
@@ -35,6 +35,7 @@ fn desired_operation_ports(data: &NodeData) -> (bool, bool) {
         NodeData::BomComponent { is_assembly, .. } => (true, *is_assembly),
         NodeData::Group { .. } => (false, true),
         NodeData::Operation { .. } => (false, false),
+        NodeData::Plan { .. } => (true, false),
     }
 }
 

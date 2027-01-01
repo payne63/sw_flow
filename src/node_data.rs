@@ -45,6 +45,11 @@ pub(crate) enum NodeData {
         label: String,
         source_paths: Vec<PathBuf>,
     },
+    /// Drawing (plan) node attached by the Plans operation: the `.slddrw`
+    /// file sharing a source file's name, found in the same directory.
+    Plan {
+        path: PathBuf,
+    },
 }
 
 /// Purple header and accent shared by operation cards, their Process button
@@ -82,6 +87,11 @@ impl NodeData {
                 .unwrap_or("Fichier SolidWorks")
                 .to_owned(),
             Self::Operation { label, .. } | Self::Group { label, .. } => label.clone(),
+            Self::Plan { path } => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Plan")
+                .to_owned(),
             Self::BomComponent { name, path, .. } => {
                 if name.is_empty() {
                     path.clone()
@@ -101,7 +111,7 @@ impl NodeData {
                 matches!(file_kind, SolidWorksFileKind::Assembly)
             }
             Self::BomComponent { is_assembly, .. } => *is_assembly,
-            Self::Operation { .. } | Self::Group { .. } => false,
+            Self::Operation { .. } | Self::Group { .. } | Self::Plan { .. } => false,
         }
     }
 
@@ -126,6 +136,9 @@ impl NodeData {
                 }
             }
             Self::Group { .. } => (rgb(0x2C384C), rgb(0x6886B0)),
+            // Dark amber band and yellow accent: the plan cards read as
+            // yellow while keeping the white header text readable.
+            Self::Plan { .. } => (rgb(0x7A5C10), rgb(0xF2C94C)),
         }
     }
 
@@ -135,6 +148,7 @@ impl NodeData {
     pub(crate) fn source_paths(&self) -> Vec<&Path> {
         match self {
             Self::SolidWorksInput { path, .. } => vec![path.as_path()],
+            Self::Plan { path } => vec![path.as_path()],
             Self::Operation { source_paths, .. } | Self::Group { source_paths, .. } => {
                 source_paths.iter().map(PathBuf::as_path).collect()
             }
@@ -156,7 +170,7 @@ impl NodeData {
                 properties: current,
                 ..
             } => *current = properties,
-            Self::Operation { .. } | Self::Group { .. } => {}
+            Self::Operation { .. } | Self::Group { .. } | Self::Plan { .. } => {}
         }
     }
 
@@ -170,7 +184,7 @@ impl NodeData {
                 sheet_metal: current,
                 ..
             } => *current = sheet_metal,
-            Self::Operation { .. } | Self::Group { .. } => {}
+            Self::Operation { .. } | Self::Group { .. } | Self::Plan { .. } => {}
         }
     }
 
@@ -180,7 +194,7 @@ impl NodeData {
             Self::SolidWorksInput { sheet_metal, .. } | Self::BomComponent { sheet_metal, .. } => {
                 sheet_metal.is_sheet_metal
             }
-            Self::Operation { .. } | Self::Group { .. } => false,
+            Self::Operation { .. } | Self::Group { .. } | Self::Plan { .. } => false,
         }
     }
 
