@@ -19,6 +19,11 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);
+            // The canvas and the top strip paint their own dark colors, but
+            // the component palette initializes light: dialogs and other
+            // palette-driven widgets rendered on white. Keep the whole
+            // application on the dark theme.
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // Wide enough for the top strip at its 16px font: the OS default
             // width would clip the search field off the right edge.
             let options = WindowOptions {

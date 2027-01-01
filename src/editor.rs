@@ -338,7 +338,11 @@ pub(crate) fn show_message_dialog(
     lines: Vec<String>,
 ) {
     window.open_dialog(cx, move |dialog, _, _| {
+        // Popup background matched to the dark Windows menu the
+        // operation-creation menu renders with (#2C2C2C on this machine),
+        // rather than the theme's near-black background.
         dialog
+            .bg(rgb(0x2C2C2C))
             .title(title)
             .child(DialogContent::new().child(
                 div()
@@ -386,7 +390,9 @@ impl SwFlowEditor {
         canvas_profile.scene.side_anchor_fan_out = SideAnchorFanOutPolicy::balanced();
         canvas_profile.scene.parallel_edge_spacing = 18.0;
         canvas_profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
-        canvas_profile.bindings.wheel_zoom_sensitivity = 0.0025;
+        // Wheel zoom well below the preset default (0.005): one wheel notch
+        // should nudge the zoom, not jump it.
+        canvas_profile.bindings.wheel_zoom_sensitivity = 0.001;
         // Pan the canvas with the right mouse button instead of the middle
         // one (the workflow preset defaults to PanButtons::Middle).
         canvas_profile.bindings.pan_button = PanButtons::Right;
