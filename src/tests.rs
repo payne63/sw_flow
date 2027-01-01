@@ -5,27 +5,28 @@ use crate::editor::{
 };
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{
-    CustomProperties, NodeData, OperationKind, SolidWorksFileKind, operation_colors,
+    CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
     OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO,
     SEARCH_DIM_WASH_OPACITY, canvas_appearance, create_node_renderer,
-    create_node_renderer_with_derived_branches, edge_style, node_is_operation,
+    create_node_renderer_with_derived_branches, edge_style, node_is_operation, ratio_for_top,
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
-    free_import_position, operation_node_ports, sheet_metal_paths_under, workflow_ports,
-    BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
-    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
-    OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    free_import_position, operation_node_ports, sheet_metal_paths_under, sync_group_memberships,
+    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
+    CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
+    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
+    SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
-    BranchConnectorStyle, BranchLayoutMode, CanvasPoint, CanvasProfile, CanvasSize, Edge, EdgeKind,
-    EdgeRoute, EmphasisMode, Graph, GraphChange, GraphSource as _, HandlePosition, Node, NodeId,
-    PortDirection, StructuralConnectorMode, ViewRect,
+    BranchConnectorStyle, BranchLayoutMode, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
+    Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphSource as _, HandlePosition,
+    Node, NodeId, NodeSizing, PortDirection, StructuralConnectorMode, ViewRect,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1890,7 +1891,10 @@ fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
             .find(|node| matches!(&node.data, NodeData::Group { .. }))
             .expect("group frame created");
         match &group.data {
-            NodeData::Group { source_paths, .. } => assert_eq!(source_paths.len(), 2),
+            NodeData::Group { label, source_paths } => {
+                assert_eq!(label, "Groupe de 2 fichiers");
+                assert_eq!(source_paths.len(), 2);
+            }
             _ => unreachable!(),
         }
         // Both members link to the frame, which wraps their bounds.
@@ -4275,4 +4279,238 @@ fn selection_bar_hover_shows_the_tooltip(cx: &mut gpui_kit::TestAppContext) {
         resting,
         "tooltip still painted after the mouse left"
     );
+}
+
+/// Group titles pluralize the distinct member file count.
+#[test]
+fn group_title_pluralizes_file_count() {
+    assert_eq!(group_title(0), "Groupe de 0 fichier");
+    assert_eq!(group_title(1), "Groupe de 1 fichier");
+    assert_eq!(group_title(3), "Groupe de 3 fichiers");
+}
+
+/// Group membership and titles follow geometry: nodes fully inside a frame
+/// belong to it, members moved or resized out are released, and each sync
+/// rewrites the title and file list from the current members.
+#[test]
+fn group_membership_syncs_geometrically() {
+    let mut store = CanvasStore::new(Graph::new());
+    let frame = CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(700.0, 300.0));
+    let group = store
+        .add_node(Node::container_frame(
+            "group",
+            frame,
+            NodeData::Group {
+                label: "old title".to_owned(),
+                source_paths: vec![],
+            },
+        ))
+        .unwrap();
+    let mut add = |store: &mut CanvasStore, x: f32, y: f32, file: &str| {
+        store
+            .add_node(
+                Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(x, y),
+                    NodeData::input(PathBuf::from(file)),
+                )
+                .with_fixed_size(CanvasSize::new(
+                    SOLIDWORKS_NODE_WIDTH,
+                    SOLIDWORKS_NODE_HEIGHT,
+                )),
+            )
+            .unwrap()
+    };
+    let a = add(&mut store, 100.0, 100.0, "a.SLDPRT");
+    let b = add(&mut store, 400.0, 100.0, "b.SLDPRT");
+    let c = add(&mut store, 1000.0, 100.0, "c.SLDPRT");
+    // Mimic creation: members linked explicitly.
+    store
+        .transaction(|tx| {
+            tx.set_container(a, Some(group))?;
+            tx.set_container(b, Some(group))?;
+            Ok(())
+        })
+        .unwrap();
+
+    // First sync rewrites the stale title and file list; membership already
+    // matches the geometry.
+    assert!(sync_group_memberships(&mut store));
+    {
+        let graph = store.graph();
+        match &graph.nodes.get(&group).unwrap().data {
+            NodeData::Group { label, source_paths } => {
+                assert_eq!(label, "Groupe de 2 fichiers");
+                assert_eq!(source_paths.len(), 2);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(graph.nodes.get(&a).unwrap().container, Some(group));
+        assert_eq!(graph.nodes.get(&b).unwrap().container, Some(group));
+        assert_eq!(graph.nodes.get(&c).unwrap().container, None);
+    }
+    // Idempotent: a second sync changes nothing.
+    assert!(!sync_group_memberships(&mut store));
+
+    // Moving a member out releases it and shrinks the title.
+    store
+        .transaction(|tx| {
+            tx.move_nodes([(b, CanvasPoint::new(1000.0, 500.0))])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(sync_group_memberships(&mut store));
+    {
+        let graph = store.graph();
+        assert_eq!(graph.nodes.get(&b).unwrap().container, None);
+        match &graph.nodes.get(&group).unwrap().data {
+            NodeData::Group { label, source_paths } => {
+                assert_eq!(label, "Groupe de 1 fichier");
+                assert_eq!(source_paths.len(), 1);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Resizing the frame to exclude the last member empties the group.
+    store
+        .transaction(|tx| {
+            tx.resize_node(group, NodeSizing::fixed(300.0, 300.0))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(sync_group_memberships(&mut store));
+    {
+        let graph = store.graph();
+        assert_eq!(graph.nodes.get(&a).unwrap().container, None);
+        match &graph.nodes.get(&group).unwrap().data {
+            NodeData::Group { label, source_paths } => {
+                assert_eq!(label, "Groupe de 0 fichier");
+                assert!(source_paths.is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(!sync_group_memberships(&mut store));
+}
+
+/// Dragging a member out of a group frame releases it and updates the
+/// title through the committed-change subscription.
+#[gpui_kit::test]
+fn group_membership_updates_after_dragging_a_member_out(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let (a, b) = ui.update(|window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let (a, b) = store.update(cx, |store, _| {
+            let mut add = |store: &mut CanvasStore, x: f32, file: &str| {
+                store
+                    .add_node(
+                        Node::new(
+                            "solidworks_input",
+                            CanvasPoint::new(x, 100.0),
+                            NodeData::input(PathBuf::from(file)),
+                        )
+                        .with_fixed_size(CanvasSize::new(
+                            SOLIDWORKS_NODE_WIDTH,
+                            SOLIDWORKS_NODE_HEIGHT,
+                        )),
+                    )
+                    .unwrap()
+            };
+            (add(store, 100.0, "a.SLDPRT"), add(store, 400.0, "b.SLDPRT"))
+        });
+        editor.update(cx, |editor, cx| editor.group_nodes(&[a, b], window, cx));
+        (a, b)
+    });
+    ui.refresh().unwrap();
+
+    // The group starts with both files.
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        let group = graph
+            .nodes
+            .values()
+            .find(|node| matches!(node.data, NodeData::Group { .. }))
+            .expect("group frame created");
+        match &group.data {
+            NodeData::Group { label, .. } => assert_eq!(label, "Groupe de 2 fichiers"),
+            _ => unreachable!(),
+        }
+        assert_eq!(graph.nodes.get(&b).unwrap().container, Some(group.id));
+    });
+
+    // Drag the second member below the frame.
+    let b_center = ui.read(|cx| {
+        editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(b, cx)
+            .unwrap()
+            .center()
+    });
+    ui.simulate_mouse_down(
+        b_center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    let dragged = gpui_kit::Point::new(b_center.x, b_center.y + gpui_kit::px(300.0));
+    ui.simulate_mouse_move(dragged, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+    ui.simulate_mouse_up(
+        dragged,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        let group = graph
+            .nodes
+            .values()
+            .find(|node| matches!(node.data, NodeData::Group { .. }))
+            .expect("group frame still there");
+        assert_eq!(
+            graph.nodes.get(&b).unwrap().container,
+            None,
+            "dragged member was not released"
+        );
+        assert_eq!(graph.nodes.get(&a).unwrap().container, Some(group.id));
+        match &group.data {
+            NodeData::Group { label, .. } => assert_eq!(label, "Groupe de 1 fichier"),
+            _ => unreachable!(),
+        }
+    });
+}
+
+/// The group orange connector ratio targets a fixed distance below the
+/// frame top (just under the title band) whatever the frame height, and
+/// stays inside the card for degenerate heights.
+#[test]
+fn group_orange_port_ratio_targets_the_title_band() {
+    // A 200 px frame at scale 1 (track 10) puts the dot center at the
+    // requested 38 px from the top.
+    let ratio = ratio_for_top(200.0, 10.0, 38.0);
+    let center = (200.0 - 10.0) * ratio + 10.0 / 2.0;
+    assert!((center - 38.0).abs() < 0.001);
+    // Ratios stay within [0, 1] for very short or very tall frames.
+    assert!((0.0..=1.0).contains(&ratio_for_top(20.0, 10.0, 38.0)));
+    assert!((0.0..=1.0).contains(&ratio_for_top(5000.0, 10.0, 38.0)));
+    // Degenerate frame heights fall back to a centered dot.
+    assert_eq!(ratio_for_top(8.0, 10.0, 38.0), 0.5);
 }

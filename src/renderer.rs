@@ -19,6 +19,21 @@ pub(crate) const OPERATION_INPUT_RATIO: f32 = 0.65;
 /// Vertical ratio along the node side for the orange operations dot: below
 /// the purple one, near the bottom edge of the card.
 pub(crate) const OPERATION_ORANGE_PORT_RATIO: f32 = 0.92;
+/// Canvas-pixel distance from the top of a group frame to the center of its
+/// orange connector: just below the title band (card padding, band height,
+/// a small gap, then the dot radius) instead of near the bottom edge like
+/// file cards, since group frames can be arbitrarily tall.
+const GROUP_ORANGE_PORT_TOP: f32 = 38.0;
+
+/// Ratio placing a dot `top` screen pixels below a card's top edge, given
+/// the card height and the port track. Clamped so short frames keep the dot
+/// inside, with a centered fallback for degenerate heights.
+pub(crate) fn ratio_for_top(height: f32, track: f32, top: f32) -> f32 {
+    if height <= track {
+        return 0.5;
+    }
+    ((top - track / 2.0) / (height - track)).clamp(0.0, 1.0)
+}
 /// Stroke width shared by every canvas link, hierarchy branches and
 /// operation wires alike.
 pub(crate) const WIRE_STROKE_WIDTH: f32 = 3.0;
@@ -399,11 +414,11 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             }
             // Encompassing frame: a quiet backdrop behind its members (the
             // node sits at z_index -1), titled with the grouped file count.
-            NodeData::Group { label, source_paths } => div()
+            NodeData::Group { label, .. } => div()
                 .flex()
                 .flex_col()
                 .size_full()
-                .p(px(scale(10.0)))
+                .p(px(scale(6.0)))
                 .overflow_hidden()
                 .rounded(px(scale(10.0)))
                 .bg(rgba(0x181E2A70))
@@ -411,13 +426,20 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .border_color(rgba(0x6886B085))
                 .text_color(rgb(0xD4E0F4))
                 .child(
+                    // Title band in the group's dark gray, like the file
+                    // cards' colored headers.
                     div()
                         .w_full()
                         .overflow_hidden()
-                        .font_semibold()
+                        .rounded(px(scale(5.0)))
+                        .bg(header_color)
+                        .px(px(scale(6.0)))
+                        .py(px(scale(2.0)))
+                        .font_bold()
                         .text_size(px(font(13.0)))
+                        .text_color(rgb(0xFFFFFF))
                         .truncate()
-                        .child(format!("{label} · {} fichiers", source_paths.len())),
+                        .child(label.clone()),
                 ),
         };
 
@@ -672,6 +694,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             }
         };
         let is_operation = matches!(&node.data, NodeData::Operation { .. });
+        let is_group = matches!(&node.data, NodeData::Group { .. });
         let handles = if is_operation {
             // Operation nodes carry a single purple input connector on the
             // left side, below the title band. No junction dots or right
@@ -701,14 +724,20 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     )
                 }))
                 // Second operations connector: the orange dot below the
-                // purple one, opening the same operation menu.
+                // purple one, opening the same operation menu. Group frames
+                // carry it just below their title band instead of near the
+                // bottom edge.
                 .children(orange_operation_port.map(|port| {
-                    port_handle(
-                        port,
-                        HandlePosition::Right,
-                        OPERATION_ORANGE_PORT_RATIO,
-                        orange_dot,
-                    )
+                    let ratio = if is_group {
+                        ratio_for_top(
+                            ctx.item.screen_size.height,
+                            port_ratio_track,
+                            scale(GROUP_ORANGE_PORT_TOP),
+                        )
+                    } else {
+                        OPERATION_ORANGE_PORT_RATIO
+                    };
+                    port_handle(port, HandlePosition::Right, ratio, orange_dot)
                 }))
         };
         div()

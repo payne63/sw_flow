@@ -355,3 +355,13 @@ impl SolidWorksFileKind {
         }
     }
 }
+
+/// Title of a group frame, from its distinct member file count:
+/// "Groupe de 1 fichier", "Groupe de 3 fichiers".
+pub(crate) fn group_title(file_count: usize) -> String {
+    format!(
+        "Groupe de {} fichier{}",
+        file_count,
+        if file_count > 1 { "s" } else { "" }
+    )
+}

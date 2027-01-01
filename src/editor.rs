@@ -1,6 +1,6 @@
 use crate::bom::add_bom_nodes;
 use crate::flatlist::{collect_flat_part_rows, write_flat_parts_excel};
-use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind};
+use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
     DxfCreationOutcome, StepCreationOutcome, run_dxf_creation, run_step_creation,
 };
@@ -11,8 +11,8 @@ use crate::renderer::{
 use crate::workflow::{
     assembly_node_ports, branch_lineage, file_node_ports, free_import_position,
     is_operation_port_key, migrate_operation_ports, operation_node_ports, sheet_metal_paths_under,
-    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
+    sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore,
+    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
@@ -417,6 +417,12 @@ impl SwFlowEditor {
                         });
                     }
                 }
+                // A committed canvas change (drag, resize…) may have moved
+                // nodes in or out of group frames: recompute membership and
+                // group titles geometrically.
+                FlowCanvasEvent::DocumentCommitted { .. } => {
+                    this.refresh_group_memberships(cx);
+                }
                 _ => {}
             },
         )
@@ -539,6 +545,9 @@ impl SwFlowEditor {
                 edges: edges.to_vec(),
             });
             let result = store.apply_changes(&changes);
+            // Surviving groups lose the deleted members: refresh their
+            // titles and file lists.
+            sync_group_memberships(store);
             cx.notify();
             cx.refresh_windows();
             result
@@ -557,11 +566,27 @@ impl SwFlowEditor {
     /// every member file path, so an operation created from it applies to the
     /// whole group. Frame creation and membership links land in a single
     /// transaction: one undo step ungroups everything.
+    /// Recomputes group membership geometrically after a committed change:
+    /// nodes encompassed by a group frame join it, members dragged out leave
+    /// it, and each group's title and file list follow its members.
+    fn refresh_group_memberships(&mut self, cx: &mut Context<Self>) {
+        let changed = self.entity_graph_store.update(cx, |store, cx| {
+            let changed = sync_group_memberships(store);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn group_nodes(&mut self, nodes: &[NodeId], window: &mut Window, cx: &mut Context<Self>) {
         if nodes.len() < 2 {
             return;
         }
-        let (frame, source_paths) = {
+        let (frame, mut source_paths) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             let mut min_x = f32::INFINITY;
@@ -604,7 +629,11 @@ impl SwFlowEditor {
         };
 
         let member_ids: Vec<NodeId> = nodes.to_vec();
-        let member_count = member_ids.len();
+        // The title counts distinct member files, not nodes: deduplicate the
+        // collected paths case-insensitively.
+        let mut seen = HashSet::new();
+        source_paths.retain(|path| seen.insert(path.to_string_lossy().to_lowercase()));
+        let title = group_title(source_paths.len());
         let result = self.entity_graph_store.update(cx, |store, cx| {
             let result = store.transaction(|transaction| {
                 let group = transaction.add_node_with_ports(
@@ -612,7 +641,7 @@ impl SwFlowEditor {
                         "group",
                         frame,
                         NodeData::Group {
-                            label: format!("Groupe ×{member_count}"),
+                            label: title,
                             source_paths,
                         },
                     ),
@@ -1121,6 +1150,9 @@ impl SwFlowEditor {
         migrate_operation_ports(&mut graph);
         let result = self.entity_graph_store.update(cx, |store, cx| {
             let result = store.replace_graph(graph);
+            // Save files may carry stale group titles or member lists:
+            // recompute membership and titles geometrically.
+            sync_group_memberships(store);
             cx.notify();
             cx.refresh_windows();
             result
@@ -1555,6 +1587,9 @@ impl SwFlowEditor {
                     return None;
                 }
             };
+            // The new node may land inside a group frame: re-derive
+            // membership and titles geometrically.
+            sync_group_memberships(store);
             cx.notify();
             Some(node_id)
         }) else {
@@ -1631,6 +1666,8 @@ impl SwFlowEditor {
                                 eprintln!("Impossible de créer la nomenclature: {}", error);
                             }
                         }
+                        // BOM children may land inside a group frame.
+                        sync_group_memberships(store);
                         cx.notify();
                         cx.refresh_windows();
                         result

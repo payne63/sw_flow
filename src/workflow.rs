@@ -1,6 +1,7 @@
-use crate::node_data::{NodeData, SolidWorksFileKind};
+use crate::node_data::{NodeData, SolidWorksFileKind, group_title};
 use jellyflow::*;
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
@@ -294,4 +295,110 @@ pub(crate) fn free_import_position(store: &CanvasStore, requested: CanvasPoint) 
         x: requested.x,
         y: requested.y + shift,
     }
+}
+
+/// Recomputes group membership geometrically: every sized node whose rect
+/// lies fully inside a group frame belongs to the innermost (smallest-area)
+/// such frame, and each group's title and source paths are rewritten from
+/// its members. Jellyflow keeps container membership explicit, so without
+/// this a frame resized to encompass more nodes — or a member dragged out —
+/// would leave the group stale. Returns true when the graph changed; a
+/// no-op otherwise, so repeated calls never loop on their own notifications.
+pub(crate) fn sync_group_memberships(store: &mut CanvasStore) -> bool {
+    let graph = store.graph();
+    // Group frames with their rects.
+    let frames: Vec<(NodeId, CanvasRect)> = graph
+        .nodes
+        .values()
+        .filter(|node| matches!(node.data, NodeData::Group { .. }))
+        .filter_map(|node| {
+            node.sizing
+                .explicit_size()
+                .map(|size| (node.id, CanvasRect::new(node.pos, size)))
+        })
+        .collect();
+    if frames.is_empty() {
+        return false;
+    }
+    // Desired container of every sized node: the innermost frame fully
+    // containing its rect (a frame never contains itself).
+    let mut desired: Vec<(NodeId, Option<NodeId>)> = Vec::new();
+    for node in graph.nodes.values() {
+        let Some(size) = node.sizing.explicit_size() else {
+            continue;
+        };
+        let (x, y, w, h) = (node.pos.x, node.pos.y, size.width, size.height);
+        let mut best: Option<(NodeId, f32)> = None;
+        for (frame_id, frame) in &frames {
+            if *frame_id == node.id {
+                continue;
+            }
+            let inside = x >= frame.origin.x
+                && y >= frame.origin.y
+                && x + w <= frame.origin.x + frame.size.width
+                && y + h <= frame.origin.y + frame.size.height;
+            if inside {
+                let area = frame.size.width * frame.size.height;
+                if best.is_none_or(|(_, best_area)| area < best_area) {
+                    best = Some((*frame_id, area));
+                }
+            }
+        }
+        desired.push((node.id, best.map(|(id, _)| id)));
+    }
+    // Membership changes against the current links.
+    let membership_changes: Vec<(NodeId, Option<NodeId>)> = desired
+        .iter()
+        .filter(|(node_id, wanted)| {
+            graph.nodes.get(node_id).and_then(|node| node.container) != *wanted
+        })
+        .map(|(node_id, wanted)| (*node_id, *wanted))
+        .collect();
+    // Group data rewrites: title and distinct source paths from members.
+    let mut data_changes: Vec<(NodeId, String, Vec<PathBuf>)> = Vec::new();
+    for (frame_id, _) in &frames {
+        let mut seen = HashSet::new();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for (node_id, wanted) in &desired {
+            if *wanted != Some(*frame_id) {
+                continue;
+            }
+            let Some(node) = graph.nodes.get(node_id) else {
+                continue;
+            };
+            for path in node.data.source_paths() {
+                if seen.insert(path.to_string_lossy().to_lowercase()) {
+                    paths.push(path.to_path_buf());
+                }
+            }
+        }
+        let title = group_title(paths.len());
+        let stale = graph.nodes.get(frame_id).is_some_and(|node| match &node.data {
+            NodeData::Group { label, source_paths } => *label != title || *source_paths != paths,
+            _ => false,
+        });
+        if stale {
+            data_changes.push((*frame_id, title, paths));
+        }
+    }
+    if membership_changes.is_empty() && data_changes.is_empty() {
+        return false;
+    }
+    // Apply in one undoable transaction.
+    store
+        .transaction(|transaction| {
+            for (node_id, container) in membership_changes {
+                transaction.set_container(node_id, container)?;
+            }
+            for (frame_id, title, paths) in data_changes {
+                transaction.update_node_data(frame_id, move |data| {
+                    if let NodeData::Group { label, source_paths } = data {
+                        *label = title;
+                        *source_paths = paths;
+                    }
+                })?;
+            }
+            Ok(())
+        })
+        .is_ok()
 }
