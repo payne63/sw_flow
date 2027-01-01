@@ -3,7 +3,7 @@ use crate::editor::{
     SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, orange_connector_entries,
     search_nodes, show_message_dialog,
 };
-use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
+use crate::flatlist::{FlatPartRow, collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors,
@@ -16,7 +16,8 @@ use crate::renderer::{
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
-    free_import_position, operation_node_ports, sheet_metal_paths_under, sync_group_memberships,
+    free_import_position, operation_node_ports, operation_scope, sheet_metal_paths_under,
+    sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
@@ -3750,7 +3751,7 @@ fn flat_part_rows_include_parts_and_assemblies() {
 
     // Parts, sub-assemblies and the main assembly are all listed, one row
     // per reference, quantities summed.
-    let rows = collect_flat_part_rows(store.graph());
+    let rows = collect_flat_part_rows_from(store.graph().nodes.values());
     assert_eq!(
         rows,
         vec![
@@ -4513,4 +4514,272 @@ fn group_orange_port_ratio_targets_the_title_band() {
     assert!((0.0..=1.0).contains(&ratio_for_top(5000.0, 10.0, 38.0)));
     // Degenerate frame heights fall back to a centered dot.
     assert_eq!(ratio_for_top(8.0, 10.0, 38.0), 0.5);
+}
+
+/// The operation scope covers the source's branch lineage and its container
+/// members, recursively — group sources include nested groups' members.
+#[test]
+fn operation_scope_covers_branch_and_container_members() {
+    let mut store = CanvasStore::new(Graph::new());
+    // Assembly A with a BOM child P (branch link).
+    let a = store
+        .add_node(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from("A.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let p = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(300.0, 0.0),
+                part_node("P", "Part", 1),
+            )
+            .with_branch_parent(a, 0)
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    // Group G with member M, and a nested group G2 with member M2.
+    let g = store
+        .add_node(Node::container_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(0.0, 400.0), CanvasSize::new(900.0, 600.0)),
+            NodeData::Group {
+                label: group_title(0),
+                source_paths: vec![],
+            },
+        ))
+        .unwrap();
+    let g2 = store
+        .add_node(Node::container_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(100.0, 500.0), CanvasSize::new(400.0, 300.0)),
+            NodeData::Group {
+                label: group_title(0),
+                source_paths: vec![],
+            },
+        ))
+        .unwrap();
+    let m = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(600.0, 500.0),
+                part_node("M", "Member", 1),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let m2 = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(200.0, 600.0),
+                part_node("M2", "Member two", 1),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    store
+        .transaction(|tx| {
+            tx.set_container(m, Some(g))?;
+            tx.set_container(g2, Some(g))?;
+            tx.set_container(m2, Some(g2))?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(operation_scope(store.graph(), a), vec![a, p]);
+    let scope_g = operation_scope(store.graph(), g);
+    assert_eq!(scope_g.len(), 4);
+    for id in [g, m, g2, m2] {
+        assert!(scope_g.contains(&id), "scope missing {id:?}");
+    }
+}
+
+/// Flat list rows are collected from the operation's source subtree only:
+/// an operation wired from assembly A never sees assembly B's parts.
+#[test]
+fn flat_part_rows_scope_to_the_operation_source() {
+    let mut store = CanvasStore::new(Graph::new());
+    let a = store
+        .add_node(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from("A.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let _p1 = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(300.0, 0.0),
+                part_node("P1", "Part one", 2),
+            )
+            .with_branch_parent(a, 0)
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let b = store
+        .add_node(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 500.0),
+                NodeData::input(PathBuf::from("B.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let _p3 = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(300.0, 500.0),
+                part_node("P3", "Part three", 1),
+            )
+            .with_branch_parent(b, 0)
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+
+    let scope = operation_scope(store.graph(), a);
+    let rows = collect_flat_part_rows_from(
+        scope
+            .iter()
+            .filter_map(|id| store.graph().nodes.get(id)),
+    );
+    let references: Vec<&str> = rows.iter().map(|row| row.reference.as_str()).collect();
+    assert!(references.contains(&"P1"), "missing P1: {references:?}");
+    assert!(!references.contains(&"P3"), "leaked P3: {references:?}");
+    let p1 = rows.iter().find(|row| row.reference == "P1").unwrap();
+    assert_eq!(p1.quantity, 2);
+    // The unscoped collection still sees every assembly on the graph.
+    let all = collect_flat_part_rows_from(store.graph().nodes.values());
+    assert!(all.iter().any(|row| row.reference == "P3"));
+}
+
+/// A flat-list operation with no source wire shows the empty-source notice
+/// instead of extracting from the whole graph (the graph here contains a
+/// part, which the old whole-graph behavior would have exported).
+#[gpui_kit::test]
+fn flat_list_operation_without_source_shows_notice(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let operation = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        store.update(cx, |store, _| {
+            // A part on the graph: whole-graph extraction would find it.
+            store
+                .add_node(Node::new(
+                    "bom_component",
+                    CanvasPoint::new(500.0, 400.0),
+                    part_node("P1", "Part one", 1),
+                ))
+                .unwrap();
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            include_children: true,
+                            label: OperationKind::FlatListCreation.label().to_owned(),
+                            source_paths: vec![PathBuf::from("A.SLDASM")],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    // Click the operation card's Process button.
+    let position = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some("Process"))
+                .expect("Process button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // The empty-source notice opens (no save prompt despite the part on the
+    // graph), and the operation node is untouched.
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(dialog_open, "the empty-source notice did not open");
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        assert!(store.graph().nodes.contains_key(&operation));
+    });
 }

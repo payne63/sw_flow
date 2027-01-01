@@ -1,5 +1,5 @@
 use crate::bom::add_bom_nodes;
-use crate::flatlist::{collect_flat_part_rows, write_flat_parts_excel};
+use crate::flatlist::{collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
     DxfCreationOutcome, StepCreationOutcome, run_dxf_creation, run_step_creation,
@@ -10,10 +10,10 @@ use crate::renderer::{
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, file_node_ports, free_import_position,
-    is_operation_port_key, migrate_operation_ports, operation_node_ports, sheet_metal_paths_under,
-    sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore,
-    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
-    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    is_operation_port_key, migrate_operation_ports, operation_node_ports, operation_scope,
+    sheet_metal_paths_under, sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP,
+    BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
+    OPERATION_ORANGE_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -1208,7 +1208,7 @@ impl SwFlowEditor {
                 self.process_step_creation(node, &source_paths, window, cx);
             }
             Some(OperationKind::FlatListCreation) => {
-                self.process_flat_parts_list(window, cx);
+                self.process_flat_parts_list(node, window, cx);
             }
             _ => show_message_dialog(
                 window,
@@ -1467,17 +1467,34 @@ impl SwFlowEditor {
     /// Launch the flat parts list: collect the rows from the graph nodes,
     /// ask where to save the Excel workbook, then write it on a worker
     /// thread and report the outcome. No SolidWorks automation involved.
-    fn process_flat_parts_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Launch the flat parts list extraction for an operation node: rows are
+    /// collected from the operation's source scope only — the assembly or
+    /// group the operation was wired from, with its branch descendants and
+    /// container members — never from the whole graph.
+    fn process_flat_parts_list(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
         let rows = {
             let store = self.entity_graph_store.read(cx);
-            collect_flat_part_rows(store.graph())
+            let graph = store.graph();
+            match graph
+                .edges
+                .values()
+                .find(|edge| edge.target == node)
+                .map(|edge| edge.source)
+            {
+                Some(source) => collect_flat_part_rows_from(
+                    operation_scope(graph, source)
+                        .iter()
+                        .filter_map(|id| graph.nodes.get(id)),
+                ),
+                None => Vec::new(),
+            }
         };
         if rows.is_empty() {
             show_message_dialog(
                 window,
                 cx,
                 "Extraction à plat",
-                vec!["Aucune pièce dans le graphe.".to_owned()],
+                vec!["Aucune pièce dans la source de cette opération.".to_owned()],
             );
             return;
         }

@@ -171,6 +171,30 @@ pub(crate) fn branch_lineage<N, E, P>(graph: &Graph<N, E, P>, root: NodeId) -> V
     lineage
 }
 
+/// The nodes an operation wired from `source` applies to: the source's
+/// whole branch lineage plus its container members, recursively — so a
+/// group source covers its members and nested groups, and an assembly
+/// source covers its BOM tree.
+pub(crate) fn operation_scope(graph: &Graph<NodeData, (), ()>, source: NodeId) -> Vec<NodeId> {
+    let mut ids = branch_lineage(graph, source);
+    let mut index = 0;
+    while index < ids.len() {
+        let id = ids[index];
+        index += 1;
+        for member in graph
+            .nodes
+            .values()
+            .filter(|node| node.container == Some(id))
+            .map(|node| node.id)
+        {
+            if !ids.contains(&member) {
+                ids.push(member);
+            }
+        }
+    }
+    ids
+}
+
 /// Sheet-metal component file paths under the source node of an operation
 /// node: the operation's incoming wire identifies its source, and the
 /// source's whole branch lineage is scanned for BOM components flagged as

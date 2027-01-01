@@ -1,13 +1,15 @@
 //! Flat parts list ("Extraction à plat"): an Excel workbook built purely
 //! from the graph nodes — no SolidWorks automation involved.
 //!
-//! Every item present on screen — parts, sub-assemblies and the main
-//! assembly — contributes its reference (code), designation and quantity;
-//! rows are grouped by reference and the quantities are summed across all
-//! assemblies, so each reference appears exactly once.
+//! Every item in scope — parts, sub-assemblies and assembly inputs —
+//! contributes its reference (code), designation and quantity; rows are
+//! grouped by reference and the quantities are summed, so each reference
+//! appears exactly once. The extraction scopes its rows to the operation's
+//! source subtree (the assembly or group it was wired from), not the whole
+//! graph.
 
 use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
-use jellyflow::Graph;
+use jellyflow::Node;
 use rust_xlsxwriter::{Format, Workbook};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,13 +23,17 @@ pub(crate) struct FlatPartRow {
     pub quantity: u32,
 }
 
-/// Collect the flat parts list from the graph: every BOM component (parts
-/// and sub-assemblies) plus each main assembly input node, grouped by
-/// reference with quantities summed across all assemblies, sorted by
-/// reference. Main assemblies count once each.
-pub(crate) fn collect_flat_part_rows(graph: &Graph<NodeData, (), ()>) -> Vec<FlatPartRow> {
+/// Collect the flat parts list from an explicit node subset: the extraction
+/// scopes its rows to the operation's source subtree (the assembly or group
+/// it was wired from), never the whole graph. Every BOM component (parts and
+/// sub-assemblies) plus each assembly input node contributes a row, grouped
+/// by reference with quantities summed, sorted by reference. Assembly inputs
+/// count once each.
+pub(crate) fn collect_flat_part_rows_from<'a>(
+    nodes: impl IntoIterator<Item = &'a Node<NodeData>>,
+) -> Vec<FlatPartRow> {
     let mut rows: BTreeMap<String, FlatPartRow> = BTreeMap::new();
-    for node in graph.nodes.values() {
+    for node in nodes {
         let (document, properties, quantity) = match &node.data {
             NodeData::BomComponent {
                 path,
