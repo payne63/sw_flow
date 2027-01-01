@@ -1,8 +1,8 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::{
-    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, drop_plan_dxf_entry, format_measure,
-    normalized_path_key, operation_source_paths, orange_connector_entries, refresh_child_assemblies,
-    search_nodes, show_message_dialog,
+    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, PrinterSlot, SelectOperationPrinter,
+    drop_plan_dxf_entry, format_measure, normalized_path_key, operation_source_paths,
+    orange_connector_entries, refresh_child_assemblies, search_nodes, show_message_dialog,
 };
 use crate::flatlist::{
     DxfQuantityRow, FlatPartRow, MissingPlanRow, collect_flat_part_rows_from,
@@ -13,7 +13,9 @@ use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors, plan_colors,
 };
-use crate::operations::{exported_quantity_rows, find_plan_files};
+use crate::operations::{
+    PaperSizeGroup, exported_quantity_rows, find_plan_files, paper_size_group,
+};
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
     OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO,
@@ -28,8 +30,8 @@ use crate::workflow::{
     sheet_metal_quantity_rows_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
-    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
-    SOLIDWORKS_NODE_WIDTH,
+    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, PLANS_OPERATION_NODE_HEIGHT,
+    PRINT_OPERATION_NODE_HEIGHT, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -291,6 +293,8 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
                     include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -394,6 +398,8 @@ fn operation_nodes_have_a_single_left_input_port() {
                     include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             ),
             operation_node_ports(NodeId::new()),
@@ -423,6 +429,8 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
                 include_children: false,
                 label: "STEP".to_owned(),
                 source_paths: vec![PathBuf::from("assembly.sldasm")],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         ))
         .unwrap();
@@ -443,6 +451,8 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
                 include_children: true,
                 label: "STEP".to_owned(),
                 source_paths: vec![PathBuf::from("assembly.sldasm")],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         ))
         .unwrap();
@@ -496,6 +506,8 @@ fn plan_branch_wires_wear_the_plan_yellow(cx: &mut gpui_kit::TestAppContext) {
                 include_children: false,
                 label: OperationKind::Plans.label().to_owned(),
                 source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         ))
         .unwrap();
@@ -579,6 +591,8 @@ fn running_operation_shows_its_stage_on_the_node_card(cx: &mut gpui_kit::TestApp
                             include_children: false,
                             label: "Creation Dxf".to_owned(),
                             source_paths: vec![PathBuf::from("root.SLDASM")],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(
@@ -639,6 +653,8 @@ fn operation_node_visuals_cover_card_ports_hover_selection_and_shadow(
                     include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -1611,12 +1627,16 @@ fn shader_demo_palettes_cover_files_and_operations() {
         include_children: false,
         label: "Test".to_owned(),
         source_paths: Vec::new(),
+        printer_a4_a3: None,
+        printer_a2_a0: None,
     };
     assert_eq!(operation.colors(), operation_colors());
     let orange_operation = NodeData::Operation {
         include_children: true,
         label: "Test".to_owned(),
         source_paths: Vec::new(),
+        printer_a4_a3: None,
+        printer_a2_a0: None,
     };
     assert_eq!(orange_operation.colors(), operation_orange_colors());
 }
@@ -1692,6 +1712,8 @@ fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestApp
                     include_children: false,
                     label: "Creation des DXF".to_owned(),
                     source_paths: Vec::new(),
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -2132,6 +2154,326 @@ fn quantity_sits_in_the_header_right_and_the_title_yields(
     );
 }
 
+/// A Print operation node carries two printer comboboxes below its Process
+/// row — one for the A4-A3 plans, one for the A2-A1-A0 plans — while other
+/// operation nodes carry none. The triggers are located through their
+/// test_support labels; clicking one opens the picker menu, which needs the
+/// running spooler and stays a visual check.
+#[gpui_kit::test]
+fn print_operation_node_paints_two_printer_comboboxes(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let operation_node = |label: &str, height: f32, y: f32| {
+        Node::new(
+            "operation",
+            CanvasPoint::new(100.0, y),
+            NodeData::Operation {
+                label: label.to_owned(),
+                source_paths: vec![PathBuf::from("piece.SLDDRW")],
+                include_children: false,
+                printer_a4_a3: None,
+                printer_a2_a0: None,
+            },
+        )
+        .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, height))
+    };
+    store
+        .add_node_with_ports(
+            operation_node(
+                OperationKind::Print.label(),
+                PRINT_OPERATION_NODE_HEIGHT,
+                100.0,
+            ),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    // A non-Print operation node next to it: it must paint no combobox.
+    store
+        .add_node_with_ports(
+            operation_node(OperationKind::Step.label(), OPERATION_NODE_HEIGHT, 300.0),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let store = cx.new(|_| store);
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new(
+                "printer-comboboxes",
+                store.clone(),
+                create_node_renderer(None),
+                cx,
+            )
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let labels: Vec<String> = ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        gpui_kit::base::test_support::snapshots(window)
+            .iter()
+            .filter_map(|snapshot| snapshot.label().map(str::to_owned))
+            .collect()
+    });
+    // Exactly one trigger per slot: the Print node carries them, the Step
+    // node next to it carries none.
+    for caption in ["Imprimante A4-A3", "Imprimante A2-A1-A0"] {
+        assert_eq!(
+            labels.iter().filter(|label| label.as_str() == caption).count(),
+            1,
+            "expected exactly one « {caption} » combobox trigger: {labels:?}"
+        );
+    }
+}
+
+/// Print operation nodes are taller than the standard operation card: their
+/// two printer combobox rows need the room.
+#[test]
+fn print_operation_nodes_are_taller_for_their_comboboxes() {
+    assert_eq!(
+        operation_node_height(OperationKind::Print),
+        PRINT_OPERATION_NODE_HEIGHT
+    );
+    assert!(PRINT_OPERATION_NODE_HEIGHT > PLANS_OPERATION_NODE_HEIGHT);
+    assert!(
+        operation_node_height(OperationKind::Step) == OPERATION_NODE_HEIGHT
+            && operation_node_height(OperationKind::Plans) == PLANS_OPERATION_NODE_HEIGHT
+    );
+}
+
+/// The printer picker action stores the chosen printer on the Print
+/// operation node's data, per paper-size slot, and an empty name clears the
+/// slot. The choice lives in the node data, so graph save/load keeps it.
+#[gpui_kit::test]
+fn select_operation_printer_stores_the_choice_per_slot(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    let node = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            label: OperationKind::Print.label().to_owned(),
+                            source_paths: vec![PathBuf::from("piece.SLDDRW")],
+                            include_children: false,
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        PRINT_OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+
+    let pick = |ui: &mut gpui_kit::VisualTestContext, slot: PrinterSlot, printer: &str| {
+        let action = SelectOperationPrinter {
+            node,
+            slot,
+            printer: printer.to_owned(),
+        };
+        ui.update(|window, cx| {
+            editor.update(cx, |this, cx| {
+                this.select_operation_printer(&action, window, cx);
+            });
+        });
+    };
+    let printers = |ui: &gpui_kit::VisualTestContext| {
+        ui.read(|cx| {
+            let store = editor.read(cx).entity_graph_store.read(cx);
+            match &store.graph().nodes.get(&node).unwrap().data {
+                NodeData::Operation {
+                    printer_a4_a3,
+                    printer_a2_a0,
+                    ..
+                } => (printer_a4_a3.clone(), printer_a2_a0.clone()),
+                _ => panic!("expected an operation node"),
+            }
+        })
+    };
+
+    pick(&mut ui, PrinterSlot::A4A3, "HP LaserJet");
+    assert_eq!(
+        printers(&ui),
+        (Some("HP LaserJet".to_owned()), None),
+        "the A4-A3 slot stores its printer, the other stays empty"
+    );
+    pick(&mut ui, PrinterSlot::A2A0, "Plotter A0");
+    assert_eq!(
+        printers(&ui),
+        (
+            Some("HP LaserJet".to_owned()),
+            Some("Plotter A0".to_owned())
+        ),
+        "both slots keep their own printer"
+    );
+    pick(&mut ui, PrinterSlot::A4A3, "");
+    assert_eq!(
+        printers(&ui),
+        (None, Some("Plotter A0".to_owned())),
+        "an empty name clears the slot"
+    );
+}
+
+/// The paper-format routing of a print run: A4-A3 plans go to the small
+/// slot, A2-A1-A0 plans to the large one, anything else is unsupported.
+#[test]
+fn paper_size_group_routes_formats_to_printer_slots() {
+    for format in ["A4", "A3", "a4", "a3"] {
+        assert_eq!(
+            paper_size_group(format),
+            Some(PaperSizeGroup::Small),
+            "format {format}"
+        );
+    }
+    for format in ["A2", "A1", "A0", "a0"] {
+        assert_eq!(
+            paper_size_group(format),
+            Some(PaperSizeGroup::Large),
+            "format {format}"
+        );
+    }
+    for format in ["Autre", "", "A5", "Letter"] {
+        assert_eq!(paper_size_group(format), None, "format {format}");
+    }
+    assert_eq!(PaperSizeGroup::Small.caption(), "A4-A3");
+    assert_eq!(PaperSizeGroup::Large.caption(), "A2-A1-A0");
+}
+
+/// Process on a Print node with no printer picked opens the guidance dialog
+/// and starts no run. Safety: the node carries no printer on purpose — with
+/// a printer set, Process would launch a real SolidWorks print run on the
+/// test machine, which no headless test may do.
+#[gpui_kit::test]
+fn print_process_without_printer_shows_dialog_and_starts_no_run(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let operation = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            include_children: false,
+                            label: OperationKind::Print.label().to_owned(),
+                            source_paths: vec![PathBuf::from("piece.SLDDRW")],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        PRINT_OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    // Process dispatches to the print run, which stops at the no-printer
+    // guard before any COM work.
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.process_operation(operation, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(dialog_open, "the no-printer guidance dialog opens");
+    ui.read(|cx| {
+        let editor = editor.read(cx);
+        assert!(
+            editor.operation_stage(operation).is_none(),
+            "no print run started: the card shows no stage"
+        );
+        let store = editor.entity_graph_store.read(cx);
+        assert!(store.graph().nodes.contains_key(&operation));
+    });
+}
+
+/// The printer choices ride along in the node data: they survive a serde
+/// round-trip, and graphs saved before the fields existed load with no
+/// selection.
+#[test]
+fn operation_printer_selection_survives_serde_and_defaults_when_absent() {
+    let data = NodeData::Operation {
+        label: OperationKind::Print.label().to_owned(),
+        source_paths: vec![PathBuf::from("piece.SLDDRW")],
+        include_children: false,
+        printer_a4_a3: Some("HP LaserJet".to_owned()),
+        printer_a2_a0: Some("Plotter A0".to_owned()),
+    };
+    let json = serde_json::to_string(&data).unwrap();
+    let back: NodeData = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, data);
+
+    // A graph saved before the printer fields existed.
+    let old = r#"{"Operation":{"label":"Impression Plans","source_paths":["piece.SLDDRW"],"include_children":false}}"#;
+    let loaded: NodeData = serde_json::from_str(old).unwrap();
+    match loaded {
+        NodeData::Operation {
+            printer_a4_a3,
+            printer_a2_a0,
+            ..
+        } => {
+            assert_eq!(printer_a4_a3, None);
+            assert_eq!(printer_a2_a0, None);
+        }
+        _ => panic!("expected an operation node"),
+    }
+}
+
 #[gpui_kit::test]
 fn reduced_node_heights_keep_content_inside_the_cards(cx: &mut gpui_kit::TestAppContext) {
     cx.update(gpui_kit::init);
@@ -2180,6 +2522,8 @@ fn reduced_node_heights_keep_content_inside_the_cards(cx: &mut gpui_kit::TestApp
                     include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -2862,6 +3206,8 @@ fn operation_wire_anchors_and_stubs_follow_inset_ports(cx: &mut gpui_kit::TestAp
                     include_children: false,
                     label: "Creation STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -3216,6 +3562,8 @@ fn graph_json_round_trip_preserves_the_whole_graph() {
                     include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -3680,6 +4028,8 @@ fn sheet_metal_paths_under_finds_tole_components() {
                     include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -3759,6 +4109,8 @@ fn sheet_metal_paths_under_finds_tole_components() {
                     include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             ),
             operation_node_ports(NodeId::new()),
@@ -3796,6 +4148,8 @@ fn sheet_metal_paths_under_includes_a_sheet_metal_part_source() {
                     include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from(r"G:\SW\tole.SLDPRT")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -3865,6 +4219,8 @@ fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAp
                             include_children: false,
                             label: OperationKind::Pdf.label().to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(
@@ -4002,6 +4358,8 @@ fn plans_operation_attaches_found_plans_as_child_nodes(cx: &mut gpui_kit::TestAp
                             include_children: false,
                             label: OperationKind::Plans.label().to_owned(),
                             source_paths: vec![part_path.clone()],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(
@@ -4114,6 +4472,8 @@ fn plans_operation_nodes_carry_the_orange_connector() {
                         include_children: false,
                         label: label.to_owned(),
                         source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                        printer_a4_a3: None,
+                        printer_a2_a0: None,
                     },
                 )
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -4187,6 +4547,8 @@ fn migrate_operation_ports_drops_group_hierarchy_ports() {
                 include_children: false,
                 label: OperationKind::Step.label().to_owned(),
                 source_paths: vec![],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         )
         .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -4268,6 +4630,8 @@ fn operation_orange_connector_targets_the_operation_children() {
                 include_children: false,
                 label: OperationKind::Plans.label().to_owned(),
                 source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         )
         .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -4315,6 +4679,8 @@ fn plans_operation_node_paints_yellow_junction_and_orange_connectors(
                     include_children: false,
                     label: OperationKind::Plans.label().to_owned(),
                     source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(
@@ -4333,6 +4699,8 @@ fn plans_operation_node_paints_yellow_junction_and_orange_connectors(
                     include_children: false,
                     label: OperationKind::Step.label().to_owned(),
                     source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(
@@ -4497,6 +4865,8 @@ fn openable_file_path_covers_file_nodes_only() {
         label: OperationKind::Plans.label().to_owned(),
         source_paths: vec![PathBuf::from("piece.SLDPRT")],
         include_children: false,
+        printer_a4_a3: None,
+        printer_a2_a0: None,
     };
     assert_eq!(operation.openable_file_path(), None);
     let group = NodeData::Group {
@@ -4547,6 +4917,8 @@ fn selection_bar_offers_open_for_file_nodes(cx: &mut gpui_kit::TestAppContext) {
                             include_children: false,
                             label: OperationKind::Step.label().to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(
@@ -4786,6 +5158,8 @@ fn apply_reload_rebuilds_children_and_reattaches_operation_wires(
                             include_children: false,
                             label: OperationKind::Step.label().to_owned(),
                             source_paths: vec![],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(
@@ -5443,16 +5817,20 @@ fn part_node_paints_no_right_side_dot(cx: &mut gpui_kit::TestAppContext) {
     });
 }
 
-/// Plans operation nodes are taller than the other operation nodes: their
+/// Plans operation nodes are taller than the standard operation nodes: their
 /// green junction dot is painted at mid-height and must clear the title band.
+/// Print operation nodes are taller still: their card carries two printer
+/// combobox rows below the Process row.
 #[test]
 fn plans_operation_nodes_are_taller() {
     assert!(operation_node_height(OperationKind::Plans) > OPERATION_NODE_HEIGHT);
+    assert!(
+        operation_node_height(OperationKind::Print) > operation_node_height(OperationKind::Plans)
+    );
     for kind in [
         OperationKind::Step,
         OperationKind::Dxf,
         OperationKind::Pdf,
-        OperationKind::Print,
         OperationKind::DxfCreation,
         OperationKind::FlatListCreation,
         OperationKind::MissingPlans,
@@ -5476,6 +5854,8 @@ fn plans_operation_node_junction_dot_clears_the_title_band(cx: &mut gpui_kit::Te
                     include_children: false,
                     label: OperationKind::Plans.label().to_owned(),
                     source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(
@@ -5768,6 +6148,8 @@ fn missing_plan_candidates_cover_parts_and_assemblies_only() {
                 include_children: false,
                 label: OperationKind::Plans.label().to_owned(),
                 source_paths: vec![],
+                printer_a4_a3: None,
+                printer_a2_a0: None,
             },
         ))
         .unwrap();
@@ -5907,6 +6289,8 @@ fn operation_document_scope_walks_past_operation_nodes() {
                     include_children: false,
                     label: OperationKind::Plans.label().to_owned(),
                     source_paths: vec![PathBuf::from(r"G:\SW\Root.SLDASM")],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(
@@ -5926,6 +6310,8 @@ fn operation_document_scope_walks_past_operation_nodes() {
                     include_children: true,
                     label: OperationKind::MissingPlans.label().to_owned(),
                     source_paths: vec![],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -5977,6 +6363,8 @@ fn wired_operation(store: &mut CanvasStore, source: NodeId, label: &str) -> Node
                     include_children: false,
                     label: label.to_owned(),
                     source_paths: vec![],
+                    printer_a4_a3: None,
+                    printer_a2_a0: None,
                 },
             )
             .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
@@ -6489,6 +6877,8 @@ fn is_assembly_node_distinguishes_assembly_nodes() {
         include_children: false,
         label: "OP".to_owned(),
         source_paths: vec![],
+        printer_a4_a3: None,
+        printer_a2_a0: None,
     }
     .is_assembly_node());
 }
@@ -7478,6 +7868,8 @@ fn flat_list_operation_without_source_shows_notice(cx: &mut gpui_kit::TestAppCon
                             include_children: true,
                             label: OperationKind::FlatListCreation.label().to_owned(),
                             source_paths: vec![PathBuf::from("A.SLDASM")],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
                         },
                     )
                     .with_fixed_size(CanvasSize::new(

@@ -6971,6 +6971,7 @@ dependencies = [
  "serde_json",
  "solidworks-automation",
  "sw-file-direct-acces",
+ "windows 0.52.0",
 ]
 
 [[package]]

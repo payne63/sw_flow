@@ -2,7 +2,7 @@ use crate::node_data::{
     NodeData, OperationKind, SolidWorksFileKind, description, operation_colors,
     operation_orange_colors, part_number, plan_colors,
 };
-use crate::editor::SwFlowEditor;
+use crate::editor::{PrinterSlot, SwFlowEditor};
 use crate::workflow::{
     CanvasStore, INPUT_PORT_KEY, OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
 };
@@ -54,6 +54,7 @@ const PORT_CENTER_INSET: f32 = 12.0;
 const BODY_ROW_PX: f32 = 16.0;
 use gpui_kit::base::{StyledExt, box_shadow};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use jellyflow::*;
 use jellyflow_gpui_kit::*;
@@ -399,13 +400,20 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                             .child("Plan"),
                     )
             }
-            NodeData::Operation { .. } => {
+            NodeData::Operation {
+                label,
+                printer_a4_a3,
+                printer_a2_a0,
+                ..
+            } => {
                 // "Process" launches the operation's action on its source
                 // files. ctx.nodrag keeps the press on the button instead of
                 // dragging the parent card.
                 let host = host.clone();
+                let printer_host = host.clone();
                 let node_id = ctx.item.id;
                 let show_button = running_stage.is_none();
+                let is_print = OperationKind::from_label(label) == Some(OperationKind::Print);
                 let process_button = div()
                     .id(format!("process-{node_id:?}"))
                     .test_support()
@@ -430,6 +438,74 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                         }
                     })
                     .child("Process");
+                // Print operations carry two printer comboboxes below the
+                // Process row: one for the A4-A3 plans, one for the A2-A1-A0
+                // plans. Each trigger opens the printer picker menu; the
+                // chosen name is stored on the node's data.
+                let printer_row = |
+                    slot: PrinterSlot,
+                    caption: &'static str,
+                    selected: &Option<String>,
+                | {
+                    let host = printer_host.clone();
+                    let trigger = div()
+                        .id(format!("printer-{slot:?}-{node_id:?}"))
+                        .test_support()
+                        .aria_label(format!("Imprimante {caption}"))
+                        .flex_1()
+                        .h(px(scale(18.0)))
+                        .overflow_hidden()
+                        .rounded(px(scale(4.0)))
+                        .border_1()
+                        .border_color(rgb(0x7A5FA8))
+                        .bg(rgb(0x2E2445))
+                        .px(px(scale(5.0)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(scale(4.0)))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x3A2E57)))
+                        .on_click(move |_, window, cx| {
+                            if let Some(host) = &host {
+                                let _ = host.update(cx, |this, cx| {
+                                    this.open_printer_menu(node_id, slot, window, cx);
+                                });
+                            }
+                        })
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(font(9.0)))
+                                .text_color(rgb(0xE2D4F5))
+                                .child(
+                                    selected
+                                        .clone()
+                                        .unwrap_or_else(|| "Imprimante…".to_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(font(9.0)))
+                                .text_color(rgb(0xB07AFF))
+                                .child(IconName::ChevronDown),
+                        );
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(scale(6.0)))
+                        .px(px(scale(BODY_ROW_PX)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(font(9.0)))
+                                .text_color(rgb(0xCED8E8))
+                                .child(caption),
+                        )
+                        .child(ctx.nodrag(trigger))
+                };
                 card_frame(6.0, 8.0)
                     .child(header(node.data.display_name(), 15.0, None))
                     .child(
@@ -452,6 +528,14 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                             }))
                             .children(show_button.then(|| ctx.nodrag(process_button))),
                     )
+                    .children(is_print.then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(scale(4.0)))
+                            .child(printer_row(PrinterSlot::A4A3, "A4-A3", printer_a4_a3))
+                            .child(printer_row(PrinterSlot::A2A0, "A2-A1-A0", printer_a2_a0))
+                    }))
             }
             // Encompassing frame: a quiet backdrop behind its members (the
             // node sits at z_index -1), titled with the grouped file count.

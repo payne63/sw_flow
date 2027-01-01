@@ -5,8 +5,8 @@ use crate::flatlist::{
 };
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
-    DxfCreationOutcome, StepCreationOutcome, find_plan_files, open_with_os, run_dxf_creation,
-    run_open_file, run_step_creation,
+    DxfCreationOutcome, PrintOutcome, StepCreationOutcome, available_printers, find_plan_files,
+    open_with_os, run_dxf_creation, run_open_file, run_print_drawings, run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{
@@ -63,6 +63,25 @@ struct CreateOperationNode {
     /// exports one DXF, an assembly one per component). Stored on the created
     /// node so the card shows the same name as the menu.
     label: &'static str,
+}
+
+/// Paper-size group served by one printer combobox of a Print operation
+/// node: small formats (A4-A3) or large formats (A2-A1-A0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PrinterSlot {
+    A4A3,
+    A2A0,
+}
+
+/// Printer-picker menu action: store the chosen printer on a Print
+/// operation node, for one paper-size group. An empty `printer` clears the
+/// selection.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = sw_flow, no_json, no_register)]
+pub(crate) struct SelectOperationPrinter {
+    pub(crate) node: NodeId,
+    pub(crate) slot: PrinterSlot,
+    pub(crate) printer: String,
 }
 
 /// Files an operation created from `source` applies to: the source node's own
@@ -286,6 +305,10 @@ pub(crate) struct SwFlowEditor {
     /// window coordinates, and the subscription that clears this state when
     /// the menu dismisses (dropped with the state, which unsubscribes).
     pub(crate) operation_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    /// Open printer-picker menu of a Print operation node: same shape as the
+    /// operation-creation menu (popup entity, anchor position, dismiss
+    /// subscription that clears the state).
+    pub(crate) printer_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// Current stage message of each running operation node, shown on the
     /// node's card while its Process action runs on a worker thread.
     operation_stages: HashMap<NodeId, String>,
@@ -582,6 +605,7 @@ impl SwFlowEditor {
             show_after_operation: true,
             hovered_selection_label: None,
             operation_menu: None,
+            printer_menu: None,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
@@ -1286,6 +1310,8 @@ impl SwFlowEditor {
                         label: label.clone(),
                         source_paths,
                         include_children: action.include_children,
+                        printer_a4_a3: None,
+                        printer_a2_a0: None,
                     },
                 )
                 .with_fixed_size(CanvasSize::new(
@@ -1320,6 +1346,101 @@ impl SwFlowEditor {
         if let Err(error) = result {
             eprintln!("Impossible de créer le nœud {}: {}", label, error);
         }
+    }
+
+    /// Printer combobox trigger of a Print operation node: enumerate the
+    /// installed printers on a worker thread (blocking spooler call), then
+    /// open the picker menu anchored at the cursor. The choice lands back on
+    /// the node through the SelectOperationPrinter action.
+    pub(crate) fn open_printer_menu(
+        &mut self,
+        node: NodeId,
+        slot: PrinterSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let printers = cx
+                    .background_executor()
+                    .spawn(async move { available_printers() })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.build_printer_menu(node, slot, printers, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Build the printer picker popup: one item per installed printer, each
+    /// carrying the SelectOperationPrinter action for this node and slot.
+    fn build_printer_menu(
+        &mut self,
+        node: NodeId,
+        slot: PrinterSlot,
+        printers: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.focus_handle.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu.action_context(focus);
+            if printers.is_empty() {
+                menu = menu.item(PopupMenuItem::new("Aucune imprimante détectée").disabled(true));
+            }
+            for printer in printers {
+                menu = menu.item(
+                    PopupMenuItem::new(printer.clone()).action(Box::new(SelectOperationPrinter {
+                        node,
+                        slot,
+                        printer,
+                    })),
+                );
+            }
+            menu
+        });
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.printer_menu = None;
+            cx.notify();
+        });
+        self.focus_handle.focus(window, cx);
+        self.printer_menu = Some((menu, window.mouse_position(), subscription));
+        cx.notify();
+    }
+
+    /// SelectOperationPrinter action: store the picked printer on the Print
+    /// operation node's data, so the choice survives graph save/load and the
+    /// future printing run can read it. An empty name clears the slot.
+    pub(crate) fn select_operation_printer(
+        &mut self,
+        action: &SelectOperationPrinter,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.entity_graph_store.update(cx, |store, _cx| {
+            store.update_node_data(action.node, |data| {
+                if let NodeData::Operation {
+                    printer_a4_a3,
+                    printer_a2_a0,
+                    ..
+                } = data
+                {
+                    let slot = match action.slot {
+                        PrinterSlot::A4A3 => printer_a4_a3,
+                        PrinterSlot::A2A0 => printer_a2_a0,
+                    };
+                    *slot = (!action.printer.is_empty()).then(|| action.printer.clone());
+                }
+            })
+        });
+        if let Err(error) = result {
+            eprintln!("Impossible de mémoriser l'imprimante : {error}");
+        }
+        cx.notify();
+        cx.refresh_windows();
     }
 
     /// "Ajuster la vue": frame the whole graph in the viewport with a smooth
@@ -1625,6 +1746,8 @@ impl SwFlowEditor {
         let Some(NodeData::Operation {
             label,
             source_paths,
+            printer_a4_a3,
+            printer_a2_a0,
             ..
         }) = data
         else {
@@ -1636,6 +1759,16 @@ impl SwFlowEditor {
             }
             Some(OperationKind::Step) => {
                 self.process_step_creation(node, &source_paths, window, cx);
+            }
+            Some(OperationKind::Print) => {
+                self.process_print(
+                    node,
+                    &source_paths,
+                    printer_a4_a3.as_deref(),
+                    printer_a2_a0.as_deref(),
+                    window,
+                    cx,
+                );
             }
             Some(OperationKind::FlatListCreation) => {
                 self.process_flat_parts_list(node, window, cx);
@@ -1921,6 +2054,128 @@ impl SwFlowEditor {
             Err(error) => {
                 eprintln!("Creation STEP impossible : {error}");
                 show_message_dialog(window, cx, "Creation STEP impossible", vec![error]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launch the printing of the operation's source drawings: each plan
+    /// goes to the printer picked for its paper format in the node's two
+    /// comboboxes (A4-A3 / A2-A1-A0). The COM run happens on a worker thread
+    /// while the card shows the current stage, and the outcome is reported.
+    fn process_print(
+        &mut self,
+        node: NodeId,
+        source_paths: &[PathBuf],
+        printer_a4_a3: Option<&str>,
+        printer_a2_a0: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One run at a time per operation node: while a run is in flight the
+        // card shows its stage instead of the Process button.
+        if self.operation_stage(node).is_some() || source_paths.is_empty() {
+            return;
+        }
+        if printer_a4_a3.is_none() && printer_a2_a0.is_none() {
+            show_message_dialog(
+                window,
+                cx,
+                "Impression impossible",
+                vec![(
+                    "Choisissez d'abord une imprimante dans les combobox du nœud (A4-A3 et/ou A2-A1-A0)."
+                        .to_owned()
+                )],
+            );
+            return;
+        }
+        let file_paths: Vec<String> = source_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let printer_a4_a3 = printer_a4_a3.map(str::to_owned);
+        let printer_a2_a0 = printer_a2_a0.map(str::to_owned);
+        // Immediate feedback on click, before the worker even starts.
+        self.set_operation_stage(node, "Démarrage…".to_owned(), cx);
+        let host = cx.entity().downgrade();
+        let progress = Arc::new(Mutex::new(OperationRunProgress {
+            stage: String::new(),
+            finished: false,
+        }));
+        let worker_progress = progress.clone();
+        window
+            .spawn(cx, async move |cx| {
+                // One synchronous block on one worker thread: the COM
+                // apartment, connection, printing and shutdown all happen
+                // there, so no COM object ever crosses a thread boundary.
+                // Stage messages cross to the UI through the shared progress.
+                let worker = cx.background_executor().spawn(async move {
+                    let result = run_print_drawings(
+                        &file_paths,
+                        printer_a4_a3.as_deref(),
+                        printer_a2_a0.as_deref(),
+                        |stage| {
+                            worker_progress.lock().unwrap().stage = stage.to_owned();
+                        },
+                    );
+                    worker_progress.lock().unwrap().finished = true;
+                    result
+                });
+                // Forward the worker's stage messages to the node's card
+                // while the printing runs.
+                let mut last_stage = String::new();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let (stage, finished) = {
+                        let state = progress.lock().unwrap();
+                        (state.stage.clone(), state.finished)
+                    };
+                    if finished {
+                        break;
+                    }
+                    if !stage.is_empty() && stage != last_stage {
+                        last_stage = stage.clone();
+                        let _ = cx.update(|_, cx| {
+                            let _ = host.update(cx, |this, cx| {
+                                this.set_operation_stage(node, stage, cx);
+                            });
+                        });
+                    }
+                }
+                let result = worker.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.clear_operation_stage(node, cx);
+                        this.on_print_finished(result, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished print run: printed count and per-file failures, or
+    /// the error message. Nothing is opened afterwards: a print run creates
+    /// no file, so the "Afficher après opération" checkbox has nothing to do.
+    fn on_print_finished(
+        &mut self,
+        result: Result<PrintOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let mut lines = vec![format!("{} plan(s) imprimé(s).", outcome.printed)];
+                if !outcome.failures.is_empty() {
+                    lines.push("Échecs :".to_owned());
+                    lines.extend(outcome.failures);
+                }
+                show_message_dialog(window, cx, "Impression terminée", lines);
+            }
+            Err(error) => {
+                eprintln!("Impression impossible : {error}");
+                show_message_dialog(window, cx, "Impression impossible", vec![error]);
             }
         }
         cx.notify();
@@ -2754,6 +3009,7 @@ impl Render for SwFlowEditor {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::open_document))
             .on_action(cx.listener(Self::create_operation_node))
+            .on_action(cx.listener(Self::select_operation_printer))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::delete_selection))
@@ -3003,6 +3259,13 @@ impl Render for SwFlowEditor {
             // text size is set here — the theme fixes none — so icons and
             // labels grow together, larger than the native menu's OS font.
             .children(self.operation_menu.as_ref().map(|(menu, position, _)| {
+                div()
+                    .text_size(px(15.))
+                    .child(deferred(anchored().position(*position).child(menu.clone())))
+            }))
+            // Open printer-picker menu of a Print operation node, anchored at
+            // the cursor like the operation-creation menu.
+            .children(self.printer_menu.as_ref().map(|(menu, position, _)| {
                 div()
                     .text_size(px(15.))
                     .child(deferred(anchored().position(*position).child(menu.clone())))

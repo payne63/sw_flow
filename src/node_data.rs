@@ -23,6 +23,14 @@ pub(crate) enum NodeData {
         /// covers the source node and all its children, and the node card
         /// wears the orange palette instead of the purple one.
         include_children: bool,
+        /// Printer picked in the node's A4-A3 combobox for a Print operation
+        /// (None until the user chooses one). Only meaningful on Print nodes.
+        #[serde(default)]
+        printer_a4_a3: Option<String>,
+        /// Printer picked in the node's A2-A1-A0 combobox for a Print
+        /// operation (None until the user chooses one).
+        #[serde(default)]
+        printer_a2_a0: Option<String>,
     },
     BomComponent {
         name: String,

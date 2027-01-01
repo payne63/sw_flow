@@ -182,10 +182,13 @@ pub(crate) fn operation_ports_for_kind(node: NodeId, kind: OperationKind) -> Vec
 
 /// Height of a newly created operation node, after its kind: Plans
 /// operation nodes are taller so their green junction dot, painted at
-/// mid-height, clears the title band.
+/// mid-height, clears the title band. Print operation nodes are taller
+/// still: their card carries two printer combobox rows below the Process
+/// row.
 pub(crate) fn operation_node_height(kind: OperationKind) -> f32 {
     match kind {
         OperationKind::Plans => PLANS_OPERATION_NODE_HEIGHT,
+        OperationKind::Print => PRINT_OPERATION_NODE_HEIGHT,
         _ => OPERATION_NODE_HEIGHT,
     }
 }
@@ -201,6 +204,9 @@ pub(crate) const OPERATION_NODE_HEIGHT: f32 = 67.0;
 /// dot, painted at mid-height, clears the title band (on the 67 px cards
 /// the dot overlapped the band's lower edge).
 pub(crate) const PLANS_OPERATION_NODE_HEIGHT: f32 = 90.0;
+/// Height of Print operation nodes: header, Process row and two printer
+/// combobox rows (A4-A3 and A2-A1-A0) stacked below it.
+pub(crate) const PRINT_OPERATION_NODE_HEIGHT: f32 = 120.0;
 pub(crate) const BOM_NODE_WIDTH: f32 = 220.0;
 /// Node heights were reduced by ~20% (112 -> 90, 84 -> 67); the cards'
 /// vertical padding absorbs the difference so text sizes and text gaps
