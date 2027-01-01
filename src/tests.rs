@@ -9,8 +9,9 @@ use crate::node_data::{
 };
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
-    OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO, canvas_appearance,
-    create_node_renderer, create_node_renderer_with_derived_branches, edge_style, node_is_operation,
+    OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO,
+    SEARCH_DIM_WASH_OPACITY, canvas_appearance, create_node_renderer,
+    create_node_renderer_with_derived_branches, edge_style, node_is_operation,
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, file_node_ports, operation_node_ports,
@@ -2269,6 +2270,18 @@ fn search_input_filters_canvas_through_emphasis_mode(cx: &mut gpui_kit::TestAppC
             EmphasisMode::None
         ));
     });
+}
+
+/// The dim veil painted over the nodes that do not match the search query
+/// must be clearly stronger than the jellyflow gpui default (0.16), which
+/// is nearly invisible on the dark canvas.
+#[test]
+fn search_dim_wash_opacity_is_stronger_than_the_gpui_default() {
+    assert_eq!(
+        canvas_appearance().chrome.emphasis_wash_opacity,
+        SEARCH_DIM_WASH_OPACITY
+    );
+    assert!(SEARCH_DIM_WASH_OPACITY >= 0.6);
 }
 
 /// The strip's "Ajuster la vue" button path: fit_view must zoom out to frame

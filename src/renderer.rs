@@ -22,6 +22,12 @@ pub(crate) const OPERATION_ORANGE_PORT_RATIO: f32 = 0.92;
 /// Stroke width shared by every canvas link, hierarchy branches and
 /// operation wires alike.
 pub(crate) const WIRE_STROKE_WIDTH: f32 = 3.0;
+/// Opacity of the dark veil jellyflow paints over the nodes that do not
+/// match the search query (the emphasis "dimmed" wash, in the canvas
+/// background color). The gpui default (0.16) barely shows on the dark
+/// canvas, so non-matching cards get a much stronger wash and clearly
+/// recede behind the matches.
+pub(crate) const SEARCH_DIM_WASH_OPACITY: f32 = 0.65;
 /// Visible socket diameter and horizontal center inset from the card frame.
 const PORT_VISIBLE_SIZE: f32 = 12.0;
 const PORT_HIT_SIZE: f32 = 14.0;
@@ -56,7 +62,13 @@ pub(crate) fn canvas_appearance() -> CanvasAppearance {
     CanvasAppearance::default()
         .with_theme(theme)
         .with_edge_stroke_width(WIRE_STROKE_WIDTH)
-        .with_chrome(CanvasChromeStyle::gpui_defaults().with_focus_rings([(0.0, 2.0); 2]))
+        .with_chrome(
+            CanvasChromeStyle::gpui_defaults()
+                .with_focus_rings([(0.0, 2.0); 2])
+                // Stronger dim veil on the nodes that do not match the
+                // search query; the gpui default is too subtle here.
+                .with_emphasis_wash_opacity(SEARCH_DIM_WASH_OPACITY),
+        )
 }
 
 /// Style resolver for the canvas wires: the links that arrive at an operation
