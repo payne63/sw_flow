@@ -2026,24 +2026,25 @@ fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
     });
 }
 
-/// Regression test: the quantity badge must not push the node content into
-/// overflow. An empty placeholder div below the row used to occupy a full
-/// line box at the default (unscaled) font size, overflowing the fixed node
-/// height so the flex column compressed the title and subtitle until their
-/// text was clipped — worst on badged nodes, whose taller row adds to the
-/// overflow. The badge row must sit at its natural position (~60px below the
-/// node top at zoom 1), not at ~45px where the overflow used to push it.
+/// The quantity lives in the colored header, pinned at the right edge of
+/// the line, and the title yields its space so a long title truncates
+/// instead of writing over the quantity. The title and quantity divs carry
+/// test_support ids, so their painted bounds are asserted from the element
+/// snapshots; the ellipsis rendering itself stays a visual check. The old
+/// body badge pill must no longer paint anywhere in the card.
 #[gpui_kit::test]
-fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext) {
+fn quantity_sits_in_the_header_right_and_the_title_yields(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     cx.update(gpui_kit::init);
     let mut store = CanvasStore::new(Graph::new());
-    store
+    let bom = store
         .add_node_with_ports(
             Node::new(
                 "bom",
                 CanvasPoint::new(100.0, 100.0),
                 NodeData::BomComponent {
-                    name: "Débit1".to_owned(),
+                    name: "Composant de débit numéro un avec une désignation très longue".to_owned(),
                     path: "débit1@Root".to_owned(),
                     file_path: Some(r"G:\SW\Débit1.SLDPRT".to_owned()),
                     is_assembly: false,
@@ -2063,7 +2064,7 @@ fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext
         gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)),
         move |_, cx| {
             jellyflow_gpui_kit::FlowCanvas::new(
-                "badge-layout",
+                "header-quantity",
                 store.clone(),
                 create_node_renderer(None),
                 cx,
@@ -2072,31 +2073,62 @@ fn quantity_badge_keeps_node_text_uncompressed(cx: &mut gpui_kit::TestAppContext
     );
     let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
     ui.refresh().unwrap();
-    let badge_top = ui.update(|window, cx| {
+    let (quantity, title, pill_quads) = ui.update(|window, cx| {
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
-        window
+        let snapshots = gpui_kit::base::test_support::snapshots(window);
+        // Snapshot bounds are already window-logical pixels (the existing
+        // item_position helper clicks them without any scale division).
+        let quantity = snapshots
+            .iter()
+            .find(|snapshot| snapshot.label() == Some("Quantité ×2"))
+            .expect("quantity painted in the header")
+            .bounds();
+        let title_id = gpui::ElementId::Name(format!("header-title-{bom:?}").into());
+        let title = snapshots
+            .iter()
+            .find(|snapshot| snapshot.path().contains(&title_id))
+            .expect("title painted in the header")
+            .bounds();
+        let quantity = quantity.map(|value| value.as_f32());
+        let title = title.map(|value| value.as_f32());
+        let pill_quads = window
             .painted_quads()
             .into_iter()
-            .filter_map(|quad| {
+            .filter(|quad| {
                 let bounds = quad.bounds.map(|value| value.as_f32() / scale);
-                // The quantity badge: small rounded quad in the right half of
-                // the node (the port dots are 12px, the badge is ~20x24).
-                (bounds.size.width > 15.0
+                bounds.size.width > 15.0
                     && bounds.size.width < 40.0
                     && bounds.size.height > 15.0
                     && bounds.size.height < 40.0
-                    && bounds.origin.x > 200.0)
-                    .then(|| bounds.origin.y)
+                    && bounds.origin.x > 200.0
+                    && bounds.origin.y > 100.0
             })
-            .min_by(f32::total_cmp)
-            .expect("badge quad painted")
+            .count();
+        (quantity, title, pill_quads)
     });
-    // The node top sits at y=100 (canvas point 100,100 at zoom 1).
-    let below_node_top = badge_top - 100.0;
+    // The node top sits at y=100 (canvas point 100,100 at zoom 1); the card
+    // is 220x90, so its right edge is x=320 and the header band occupies
+    // roughly the first 30px below the top.
+    let quantity_center_y = quantity.origin.y + quantity.size.height / 2.0;
     assert!(
-        below_node_top > 55.0,
-        "badge row sits {below_node_top:.1}px below the node top: the node text is compressed"
+        quantity_center_y > 100.0 && quantity_center_y < 145.0,
+        "quantity center at {quantity_center_y:.1}px: it must sit inside the header band, not the body rows"
+    );
+    let quantity_right = quantity.origin.x + quantity.size.width;
+    assert!(
+        quantity_right > 290.0 && quantity_right < 315.0,
+        "quantity right edge at {quantity_right:.1}px: it must be pinned at the right of the header line"
+    );
+    let title_right = title.origin.x + title.size.width;
+    assert!(
+        title_right <= quantity.origin.x + 0.5,
+        "title zone ends at {title_right:.1}px, past the quantity left edge {:.1}px: a long title would write over the quantity",
+        quantity.origin.x
+    );
+    assert_eq!(
+        pill_quads, 0,
+        "the old body badge pill still paints inside the card"
     );
 }
 
@@ -2200,28 +2232,18 @@ fn reduced_node_heights_keep_content_inside_the_cards(cx: &mut gpui_kit::TestApp
     assert!((bom_rect.size.height - BOM_NODE_HEIGHT).abs() < 0.01);
     assert!((operation_rect.size.height - OPERATION_NODE_HEIGHT).abs() < 0.01);
     assert!((rect_of(input).size.height - SOLIDWORKS_NODE_HEIGHT).abs() < 0.01);
-    // The quantity badge (the lowest element of a BOM card) still sits inside
-    // the card and high enough that the text above it is not compressed.
-    let badge = quads
-        .iter()
-        .find(|quad| {
+    // The quantity moved into the colored header (its position is asserted
+    // in quantity_sits_in_the_header_right_and_the_title_yields); the old
+    // body badge pill must no longer paint inside the BOM card.
+    assert!(
+        !quads.iter().any(|quad| {
             inside(bom_rect, quad)
                 && quad.size.width > 15.0
                 && quad.size.width < 40.0
                 && quad.size.height > 15.0
                 && quad.size.height < 40.0
-        })
-        .expect("badge quad painted");
-    let badge_bottom = badge.origin.y + badge.size.height;
-    assert!(
-        badge_bottom <= bom_rect.origin.y + bom_rect.size.height,
-        "badge bottom {badge_bottom:.1} overflows the card bottom {:.1}",
-        bom_rect.origin.y + bom_rect.size.height
-    );
-    assert!(
-        badge.origin.y - bom_rect.origin.y > 50.0,
-        "badge row sits only {:.1}px below the card top: the text is compressed",
-        badge.origin.y - bom_rect.origin.y
+        }),
+        "the old body badge pill still paints inside the BOM card"
     );
     // The Process button (the lowest element of an operation card) still sits
     // inside the card.

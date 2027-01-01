@@ -242,10 +242,20 @@ pub(crate) fn create_node_renderer_with_derived_branches(
         // use BODY_ROW_PX instead, so their text starts past the connector
         // dots instead of colliding with them. The header has no extra
         // vertical padding, so fixed-height cards keep their former text
-        // rhythm and cannot clip their lowest row.
-        let header = |title: String, font_size: f32| {
+        // rhythm and cannot clip their lowest row. The header is a flex row:
+        // the title takes the remaining width and truncates with an ellipsis
+        // (overflow hidden zeroes its automatic minimum size in the flex
+        // layout, so a long title can never write over the quantity), while
+        // the quantity stays pinned at the right edge and never shrinks. The
+        // title and quantity carry test_support ids (like the Process
+        // button) so tests can assert their positions from the snapshots.
+        let node_id = ctx.item.id;
+        let header = |title: String, font_size: f32, quantity: Option<u32>| {
             div()
+                .flex()
+                .items_center()
                 .w_full()
+                .gap(px(scale(6.0)))
                 .overflow_hidden()
                 .rounded(px(scale(5.0)))
                 .bg(header_color)
@@ -253,8 +263,23 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .font_bold()
                 .text_size(px(font(font_size)))
                 .text_color(rgb(0xFFFFFF))
-                .truncate()
-                .child(title)
+                .child(
+                    div()
+                        .id(format!("header-title-{node_id:?}"))
+                        .test_support()
+                        .flex_1()
+                        .overflow_hidden()
+                        .truncate()
+                        .child(title),
+                )
+                .children(quantity.map(|quantity| {
+                    div()
+                        .id(format!("header-quantity-{node_id:?}"))
+                        .test_support()
+                        .aria_label(format!("Quantité ×{quantity}"))
+                        .flex_shrink_0()
+                        .child(format!("×{quantity}"))
+                }))
         };
 
         let card = match &node.data {
@@ -267,7 +292,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 let description = description(properties);
 
                 card_frame(7.0, 4.0)
-                    .child(header(title, 14.0))
+                    .child(header(title, 14.0, None))
                     .child(
                         div()
                             .w_full()
@@ -303,13 +328,8 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     name.clone()
                 };
                 let subtitle = file_path.as_deref().unwrap_or(path);
-                let badge_text_color = if *is_assembly {
-                    rgb(0x10231C)
-                } else {
-                    rgb(0x10233A)
-                };
                 card_frame(7.0, 4.0)
-                    .child(header(title, 14.0))
+                    .child(header(title, 14.0, (*quantity > 1).then_some(*quantity)))
                     .child(
                         div()
                             .w_full()
@@ -322,38 +342,19 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(scale(6.0)))
                             .px(px(scale(BODY_ROW_PX)))
+                            .text_size(px(font(10.0)))
                             .text_color(rgb(0xCED8E8))
-                            .child(
-                                div().text_size(px(font(10.0))).child(
-                                    NodeData::component_kind_label(
-                                        *is_assembly,
-                                        sheet_metal.is_sheet_metal,
-                                    ),
-                                ),
-                            )
-                            .children((*quantity > 1).then(|| {
-                                div()
-                                    .flex_shrink_0()
-                                    .p(px(scale(4.0)))
-                                    .rounded_full()
-                                    .bg(accent_color)
-                                    .text_color(badge_text_color)
-                                    .font_bold()
-                                    .text_size(px(font(10.0)))
-                                    .child(format!("×{quantity}"))
-                            })),
+                            .child(NodeData::component_kind_label(
+                                *is_assembly,
+                                sheet_metal.is_sheet_metal,
+                            )),
                     )
                     // No empty placeholder div here: an empty text child still
                     // occupies a full line box at the default (unscaled) font
                     // size, which overflowed the fixed node height and made
                     // the flex column compress the title and subtitle until
-                    // their text was clipped — worst on nodes carrying the
-                    // quantity badge, whose taller row adds to the overflow.
+                    // their text was clipped.
                     .children((*suppressed || *hidden).then(|| {
                         div()
                             .px(px(scale(BODY_ROW_PX)))
@@ -379,7 +380,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     .map(|parent| parent.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 card_frame(7.0, 4.0)
-                    .child(header(title, 14.0))
+                    .child(header(title, 14.0, None))
                     .child(
                         div()
                             .w_full()
@@ -430,7 +431,7 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     })
                     .child("Process");
                 card_frame(6.0, 8.0)
-                    .child(header(node.data.display_name(), 15.0))
+                    .child(header(node.data.display_name(), 15.0, None))
                     .child(
                         div()
                             .flex()
