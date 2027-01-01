@@ -30,6 +30,7 @@ use crate::workflow::{
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
     SOLIDWORKS_NODE_WIDTH,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
@@ -3475,19 +3476,20 @@ fn operation_labels_round_trip_and_file_kind_operations() {
     assert_eq!(OperationKind::from_label("Inexistant"), None);
 }
 
-/// The menu icon table agreed with the user: each kind prefixes its menu
-/// entry with this glyph while the stored label stays clean.
+/// The menu icon table agreed with the user, as Lucide equivalents of the
+/// UTF-8 glyphs first chosen: each kind shows this icon beside its menu
+/// entry while the stored label stays clean.
 #[test]
 fn operation_kind_icons_match_the_agreed_table() {
     for (kind, icon) in [
-        (OperationKind::Step, "\u{2B21}"),
-        (OperationKind::Dxf, "\u{270E}"),
-        (OperationKind::Plans, "\u{1F50D}\u{FE0E}"),
-        (OperationKind::Pdf, "\u{1F4C4}"),
-        (OperationKind::Print, "\u{2399}"),
-        (OperationKind::DxfCreation, "\u{270E}"),
-        (OperationKind::FlatListCreation, "\u{25A4}"),
-        (OperationKind::MissingPlans, "\u{2297}"),
+        (OperationKind::Step, IconName::Box),
+        (OperationKind::Dxf, IconName::Pencil),
+        (OperationKind::Plans, IconName::Search),
+        (OperationKind::Pdf, IconName::FileText),
+        (OperationKind::Print, IconName::Printer),
+        (OperationKind::DxfCreation, IconName::Pencil),
+        (OperationKind::FlatListCreation, IconName::List),
+        (OperationKind::MissingPlans, IconName::FileX),
     ] {
         assert_eq!(kind.icon(), icon, "icon of {kind:?}");
     }
@@ -3552,6 +3554,45 @@ fn operation_menu_renders_its_items(cx: &mut gpui_kit::TestAppContext) {
             .any(|label| label.contains("Recherche des plans")),
         "second menu item missing from snapshots: {labels:?}"
     );
+}
+
+/// Every Lucide icon used by the app (top strip and selection bar) loads
+/// from the complete catalog: the default asset bundle (107 icons) lacks
+/// several of them, which rendered invisible until the app switched to
+/// AllAssets.
+#[test]
+fn all_assets_loads_the_app_icons() {
+    use gpui_kit::AssetSource as _;
+    let assets = gpui_kit::assets::AllAssets::new("");
+    for path in [
+        "icons/file-plus.svg",
+        "icons/folder-open.svg",
+        "icons/save.svg",
+        "icons/undo-2.svg",
+        "icons/redo-2.svg",
+        "icons/maximize.svg",
+        "icons/x.svg",
+        "icons/settings.svg",
+        "icons/external-link.svg",
+        "icons/refresh-cw.svg",
+        "icons/chevron-down.svg",
+        "icons/chevron-right.svg",
+        "icons/group.svg",
+        "icons/trash.svg",
+        "icons/box.svg",
+        "icons/pencil.svg",
+        "icons/search.svg",
+        "icons/file-text.svg",
+        "icons/printer.svg",
+        "icons/list.svg",
+        "icons/file-x.svg",
+    ] {
+        let bytes = assets
+            .load(path)
+            .unwrap_or_else(|error| panic!("{path} failed to load: {error}"))
+            .unwrap_or_else(|| panic!("{path} is not embedded"));
+        assert!(!bytes.is_empty(), "{path} is empty");
+    }
 }
 
 #[test]
@@ -5102,6 +5143,107 @@ fn plan_node_paints_no_right_side_dot(cx: &mut gpui_kit::TestAppContext) {
         assert!(
             dot_near(x, y, w, h, purple, 1),
             "purple operations connector missing on the plan card"
+        );
+    });
+}
+
+/// A part card keeps its left hierarchy dot (where the parent wire lands)
+/// and its purple operations connector, but paints no dot on its right
+/// side: a part cannot have children. Assemblies keep both dots (covered by
+/// file_node_keeps_hierarchy_dots_without_in_out_ports).
+#[gpui_kit::test]
+fn part_node_paints_no_right_side_dot(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let part = store
+        .add_node_with_ports(
+            Node::new(
+                "bom",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::BomComponent {
+                    name: "Piece1".to_owned(),
+                    path: "piece1@Root".to_owned(),
+                    file_path: Some(r"G:\SW\Piece1.SLDPRT".to_owned()),
+                    is_assembly: false,
+                    suppressed: false,
+                    hidden: false,
+                    quantity: 1,
+                    properties: CustomProperties::new(),
+                    sheet_metal: Default::default(),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured_rects
+            .borrow_mut()
+            .insert(ctx.item.id, ctx.item.screen_rect());
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(1200.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("part-dots", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rects = rects.borrow().clone();
+
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        // Same dot probe as the plan card test: a small painted dot of
+        // `color` inside the given rect; `side` -1 restricts to the left
+        // edge, 1 to the right edge.
+        let dot_near = |x: f32, y: f32, w: f32, h: f32, color: gpui::Hsla, side: i32| {
+            quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= x - 2.0
+                    && center.0 <= x + w + 2.0
+                    && center.1 >= y - 2.0
+                    && center.1 <= y + h + 2.0
+                    && match side {
+                        -1 => center.0 <= x + 20.0,
+                        1 => center.0 >= x + w - 20.0,
+                        _ => true,
+                    }
+                    && quad.background.as_solid() == Some(color)
+            })
+        };
+        let blue: gpui::Hsla = gpui_kit::rgb(0x42C6F8).into();
+        let purple: gpui::Hsla = gpui_kit::rgb(0xB07AFF).into();
+        let rect = rects.get(&part).copied().expect("part rect captured");
+        let (x, y, w, h) = (
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        );
+        assert!(
+            dot_near(x, y, w, h, blue, -1),
+            "left hierarchy dot missing on the part card"
+        );
+        assert!(
+            !dot_near(x, y, w, h, blue, 1),
+            "no blue dot on the right side of a part card"
+        );
+        assert!(
+            dot_near(x, y, w, h, purple, 1),
+            "purple operations connector missing on the part card"
         );
     });
 }

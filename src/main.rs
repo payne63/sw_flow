@@ -15,7 +15,10 @@ use gpui_kit::*;
 
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // AllAssets embeds the complete Lucide catalog: the default Assets
+        // bundle (107 icons) lacks FilePlus, Save and X, which rendered
+        // invisible in the top strip.
+        .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             gpui_kit::init(cx);

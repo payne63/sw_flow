@@ -1,4 +1,5 @@
 use gpui_kit::*;
+use gpui_kit::assets::IconName;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use sw_file_direct_acces::SheetMetalInfo;
@@ -340,19 +341,19 @@ impl OperationKind {
         }
     }
 
-    /// UTF-8 icon shown in front of the operation's entry in the creation
-    /// menu, chosen with the user. Presentational only: the label stored on
-    /// the created node stays clean, so Process dispatch keeps matching it.
-    /// Emoji-range codepoints render through the Windows menu font.
-    pub(crate) fn icon(self) -> &'static str {
+    /// Lucide icon shown beside the operation's entry in the creation menu —
+    /// the direct equivalent of the UTF-8 glyphs chosen with the user.
+    /// Presentational only: the label stored on the created node stays
+    /// clean, so Process dispatch keeps matching it.
+    pub(crate) fn icon(self) -> IconName {
         match self {
-            Self::Step => "\u{2B21}",
-            Self::Dxf | Self::DxfCreation => "\u{270E}",
-            Self::Plans => "\u{1F50D}\u{FE0E}",
-            Self::Pdf => "\u{1F4C4}",
-            Self::Print => "\u{2399}",
-            Self::FlatListCreation => "\u{25A4}",
-            Self::MissingPlans => "\u{2297}",
+            Self::Step => IconName::Box,
+            Self::Dxf | Self::DxfCreation => IconName::Pencil,
+            Self::Plans => IconName::Search,
+            Self::Pdf => IconName::FileText,
+            Self::Print => IconName::Printer,
+            Self::FlatListCreation => IconName::List,
+            Self::MissingPlans => IconName::FileX,
         }
     }
 

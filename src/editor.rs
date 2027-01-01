@@ -28,6 +28,7 @@ use gpui_kit::base::input::{Input, InputEditorStyle, InputEvent, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
 use gpui_kit::*;
@@ -1165,20 +1166,20 @@ impl SwFlowEditor {
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let mut menu = menu.action_context(focus);
             for (operation, label) in entries {
-                // The icon prefixes the menu entry only: the action keeps the
-                // clean label, which is what the created node stores and what
+                // The icon sits in the item's icon slot: the label stays
+                // clean, which is what the created node stores and what
                 // Process dispatch matches.
                 menu = menu.item(
-                    PopupMenuItem::new(format!("{} {}", operation.icon(), label)).action(Box::new(
-                        CreateOperationNode {
+                    PopupMenuItem::new(label)
+                        .icon(operation.icon())
+                        .action(Box::new(CreateOperationNode {
                             source: drop.from.node,
                             source_port: from_port,
                             include_children,
                             position: drop.canvas_pos,
                             operation,
                             label,
-                        },
-                    )),
+                        })),
                 );
             }
             menu
@@ -1397,26 +1398,24 @@ impl SwFlowEditor {
         .detach();
     }
 
-    /// The "Charger graph…" strip button: native open dialog, then the file
-    /// is read and validated off the foreground thread. The window-spawned
-    /// task keeps a window context, which the confirmation dialog and the
-    /// view-state restore need.
+    /// The "Charger un graphe…" strip button: native file picker filtered to
+    /// the .json graph files, then the file is read and validated off the
+    /// foreground thread. The window-spawned task keeps a window context,
+    /// which the confirmation dialog and the view-state restore need.
     fn load_graph(&mut self, _: &LoadGraph, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Charger un graphe".into()),
-        });
         let host = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let Ok(Ok(Some(paths))) = receiver.await else {
+                // The GPUI path prompt has no extension filter; rfd does.
+                let file = AsyncFileDialog::new()
+                    .set_title("Charger un graphe")
+                    .add_filter("Graphe (*.json)", &["json"])
+                    .pick_file()
+                    .await;
+                let Some(file) = file else {
                     return;
                 };
-                let Some(path) = paths.into_iter().next() else {
-                    return;
-                };
+                let path = file.path().to_path_buf();
                 let result = cx
                     .background_executor()
                     .spawn(async move { load_graph_from_path(&path) })
@@ -2423,47 +2422,41 @@ fn selection_bar(
     });
     let fold_label = if folded { "Dépliage" } else { "Pliage" };
     // The fold icon follows the tree convention rather than the action:
-    // ▼ while the branch is open, ▶ once it is folded.
+    // chevron down while the branch is open, chevron right once folded.
     let fold_icon = if folded {
-        "\u{25B6}\u{FE0E}"
+        IconName::ChevronRight
     } else {
-        "\u{25BC}\u{FE0E}"
+        IconName::ChevronDown
     };
     // (id, icon, accessibility name — also the tooltip text —, enabled,
-    // action). Icons are plain UTF-8 glyphs, no image files. They are chosen
-    // without emoji presentation so they render monochrome (the information
-    // source U+2139 and the heavy cross U+2716 still rendered as colored
-    // emoji despite the text variation selector); the play triangle U+25B6
-    // keeps the text variation selector (U+FE0E) for the same reason. The
-    // open icon U+2934 (arrow curving up and right) has no emoji
-    // presentation either, and neither has the reload icon U+27F3 (gapped
-    // circle arrow).
-    // Accessibility names stay unchanged for tests and screen readers.
-    // The open action targets a single file node (part, assembly, drawing,
-    // attached plan) with a real document path.
+    // action). Icons are Lucide SVGs (gpui_kit::assets::IconName), rendered
+    // at the button's text size and tinted with its ink color, like the top
+    // strip. Accessibility names stay unchanged for tests and screen
+    // readers. The open action targets a single file node (part, assembly,
+    // drawing, attached plan) with a real document path.
     let openable = single
         && graph
             .nodes
             .get(&nodes[0])
             .is_some_and(|node| node.data.openable_file_path().is_some());
-    let items: [(&str, &str, &str, bool, SelectionBarAction); 6] = [
+    let items: [(&str, IconName, &str, bool, SelectionBarAction); 6] = [
         (
             "properties",
-            "\u{2630}",
+            IconName::Settings,
             "Propriétés",
             properties.is_some(),
             SelectionBarAction::Properties,
         ),
         (
             "open",
-            "\u{2934}",
+            IconName::ExternalLink,
             "Ouvrir",
             openable,
             SelectionBarAction::Open,
         ),
         (
             "reload",
-            "\u{27F3}",
+            IconName::RefreshCw,
             "Recharger les enfants",
             reloadable,
             SelectionBarAction::ReloadChildren,
@@ -2480,14 +2473,14 @@ fn selection_bar(
         // member file.
         (
             "group",
-            "\u{29C9}",
+            IconName::Group,
             "Grouper",
             nodes.len() >= 2,
             SelectionBarAction::Group,
         ),
         (
             "delete",
-            "\u{2717}",
+            IconName::Trash,
             "Supprimer",
             true,
             SelectionBarAction::Delete,
@@ -2523,7 +2516,7 @@ fn selection_bar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
+                .text_size(px(16.0))
                 .font_medium()
                 .text_color(text)
                 .whitespace_nowrap()
@@ -2623,38 +2616,15 @@ pub(crate) fn search_nodes(graph: &Graph<NodeData, (), ()>, query: &str) -> Vec<
         .collect()
 }
 
-/// A button of the top strip, styled after the jellyflow study-canvas demo's
-/// `toolbar_btn` (examples/study-canvas/src/app/toolbar.rs): 26px tall,
-/// rounded, 11px medium ink, dark palette.
-fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(7.0))
-        .h(px(26.0))
-        .flex()
-        .items_center()
-        .active(|style| style.bg(rgba(0x94a4dc58)))
-        .rounded(px(6.0))
-        .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
-        // Same font size as the search field (16px), in the placeholder ink
-        // color shared by the whole strip.
-        .text_size(px(16.0))
-        .line_height(px(16.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(0x9FB3C8))
-        .cursor_pointer()
-        .child(label)
-}
-
-/// Square top-strip button showing a large UTF-8 icon instead of a text
-/// label. The label lives in the tooltip rendered near the cursor while
+/// Square top-strip button showing a large Lucide SVG icon instead of a text
+/// label. The icon renders at the button's text size, tinted with its ink
+/// color. The label lives in the tooltip rendered near the cursor while
 /// hovered — the same mechanism as the selection bar buttons — and in the
 /// aria label, which is what accessibility snapshots and tests match.
 fn strip_icon_button(
     cx: &mut Context<SwFlowEditor>,
     id: &'static str,
-    icon: &'static str,
+    icon: IconName,
     tooltip: &'static str,
 ) -> Stateful<Div> {
     div()
@@ -2703,9 +2673,11 @@ impl Render for SwFlowEditor {
             )
         };
         let clear_search = (!query.trim().is_empty()).then(|| {
-            strip_button("clear-search", "×").on_click(cx.listener(|this, _, window, cx| {
-                this.clear_search(window, cx);
-            }))
+            strip_icon_button(cx, "clear-search", IconName::X, "Effacer la recherche").on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.clear_search(window, cx);
+                }),
+            )
         });
         // Hairline separator between button groups, like the demo's strip.
         let separator = || div().flex_none().w(px(1.0)).h(px(16.0)).bg(rgba(0x8692ae38));
@@ -2741,33 +2713,33 @@ impl Render for SwFlowEditor {
                             .overflow_x_scroll()
                             .gap(px(6.0))
                             .child(
-                                strip_icon_button(cx, "open-document", "\u{2934}", "Ouvrir un document…")
+                                strip_icon_button(cx, "open-document", IconName::FilePlus, "Ouvrir un document…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_document(&OpenDocument, window, cx);
                                     })),
                             )
                             .child(
-                                strip_icon_button(cx, "load-graph", "\u{2193}", "Charger un graphe…")
+                                strip_icon_button(cx, "load-graph", IconName::FolderOpen, "Charger un graphe…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_graph(&LoadGraph, window, cx);
                                     })),
                             )
                             .child(
-                                strip_icon_button(cx, "save-graph", "\u{2191}", "Sauvegarder le graphe…")
+                                strip_icon_button(cx, "save-graph", IconName::Save, "Sauvegarder le graphe…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_graph(&SaveGraph, window, cx);
                                     })),
                             )
                             .child(separator())
                             .child(
-                                strip_icon_button(cx, "undo", "\u{21B6}", "Annuler")
+                                strip_icon_button(cx, "undo", IconName::Undo2, "Annuler")
                                     .opacity(if can_undo { 1.0 } else { 0.4 })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.undo(&Undo, window, cx);
                                     })),
                             )
                             .child(
-                                strip_icon_button(cx, "redo", "\u{21B7}", "Rétablir")
+                                strip_icon_button(cx, "redo", IconName::Redo2, "Rétablir")
                                     .opacity(if can_redo { 1.0 } else { 0.4 })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.redo(&Redo, window, cx);
@@ -2775,7 +2747,7 @@ impl Render for SwFlowEditor {
                             )
                             .child(separator())
                             .child(
-                                strip_icon_button(cx, "fit-view", "\u{2922}", "Ajuster la vue")
+                                strip_icon_button(cx, "fit-view", IconName::Maximize, "Ajuster la vue")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.fit_view(window, cx);
                                     })),

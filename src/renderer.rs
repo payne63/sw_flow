@@ -595,6 +595,9 @@ pub(crate) fn create_node_renderer_with_derived_branches(
         let is_group = matches!(&node.data, NodeData::Group { .. });
         // A plan cannot have children: no hierarchy dot on its right side.
         let is_plan = matches!(&node.data, NodeData::Plan { .. });
+        // Only assemblies parent children: parts and drawings paint no
+        // hierarchy dot on their right side either.
+        let can_parent = node.data.is_assembly_node();
         // Plans operation nodes parent the plan cards the operation attached.
         let is_plans_operation = matches!(&node.data, NodeData::Operation { label, .. } if
             OperationKind::from_label(label) == Some(OperationKind::Plans));
@@ -798,11 +801,12 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .absolute()
                 .inset_0()
                 // Groups carry no hierarchy dots at all — only their orange
-                // connector below; plans keep only the left dot, where the
-                // parent wire lands (a plan cannot have children).
+                // connector below; plans, parts and drawings keep only the
+                // left dot, where the parent wire lands (they cannot have
+                // children).
                 .children((!is_group).then(|| hierarchy_handle(input_port, HandlePosition::Left)))
                 .children(
-                    (!is_group && !is_plan)
+                    (!is_group && can_parent)
                         .then(|| hierarchy_handle(output_port, HandlePosition::Right)),
                 )
                 // Dedicated purple operations connector, below the centered
