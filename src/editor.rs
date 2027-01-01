@@ -9,10 +9,11 @@ use crate::renderer::{
     canvas_appearance, create_node_renderer_with_derived_branches, edge_style,
 };
 use crate::workflow::{
-    assembly_node_ports, branch_lineage, file_node_ports, is_operation_port_key,
-    migrate_operation_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
-    BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT,
-    OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    assembly_node_ports, branch_lineage, file_node_ports, free_import_position,
+    is_operation_port_key, migrate_operation_ports, operation_node_ports, sheet_metal_paths_under,
+    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
+    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
+    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -83,6 +84,36 @@ fn operation_source_paths(
         }
     }
     paths
+}
+
+/// Menu entries that belong to the orange connector (source node + all
+/// children) only, never to the purple node-only one: the multi-DXF export
+/// of an assembly — always offered there even when the intersection with
+/// plain-part children would drop it — and the flat parts list, which is
+/// built from the whole graph. Existing entries are kept as they are.
+pub(crate) fn orange_connector_entries(
+    entries: &mut Vec<(OperationKind, &'static str)>,
+    source_is_assembly: bool,
+) {
+    if source_is_assembly
+        && !entries
+            .iter()
+            .any(|(kind, _)| *kind == OperationKind::DxfCreation)
+    {
+        entries.push((
+            OperationKind::DxfCreation,
+            OperationKind::DxfCreation.label(),
+        ));
+    }
+    if !entries
+        .iter()
+        .any(|(kind, _)| *kind == OperationKind::FlatListCreation)
+    {
+        entries.push((
+            OperationKind::FlatListCreation,
+            OperationKind::FlatListCreation.label(),
+        ));
+    }
 }
 
 #[derive(Action, Clone, PartialEq)]
@@ -308,6 +339,9 @@ impl SwFlowEditor {
         canvas_profile.scene.parallel_edge_spacing = 18.0;
         canvas_profile.scene.edge_crossings = EdgeCrossingPolicy::subtle();
         canvas_profile.bindings.wheel_zoom_sensitivity = 0.0025;
+        // Pan the canvas with the right mouse button instead of the middle
+        // one (the workflow preset defaults to PanButtons::Middle).
+        canvas_profile.bindings.pan_button = PanButtons::Right;
 
         canvas_profile.connection.show_node_connect_handles = false;
         canvas_profile.connection.node_connect_handle_sides =
@@ -656,16 +690,21 @@ impl SwFlowEditor {
 
         // The orange connector covers the source node and all its children;
         // the purple one covers the source node alone.
-        let (source_paths, include_children) = {
+        let (source_paths, include_children, source_is_assembly) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             let include_children = graph
                 .ports
                 .get(&from_port)
                 .is_some_and(|port| port.key == OPERATION_ORANGE_PORT_KEY);
+            let source_is_assembly = graph
+                .nodes
+                .get(&drop.from.node)
+                .is_some_and(|node| node.data.is_assembly_node());
             (
                 operation_source_paths(graph, drop.from.node, include_children),
                 include_children,
+                source_is_assembly,
             )
         };
         if source_paths.is_empty() {
@@ -735,18 +774,10 @@ impl SwFlowEditor {
             }
             entries
         };
-        // The flat parts list is built from the whole graph: it belongs to
-        // the orange connector (source node + children), never to the purple
-        // node-only one.
-        if include_children
-            && !entries
-                .iter()
-                .any(|(kind, _)| *kind == OperationKind::FlatListCreation)
-        {
-            entries.push((
-                OperationKind::FlatListCreation,
-                OperationKind::FlatListCreation.label(),
-            ));
+        // Entries that belong to the orange connector (source node +
+        // children) only, never to the purple node-only one.
+        if include_children {
+            orange_connector_entries(&mut entries, source_is_assembly);
         }
         if entries.is_empty() {
             return;
@@ -1463,7 +1494,11 @@ impl SwFlowEditor {
             return;
         };
 
-        let position = position.unwrap_or(CanvasPoint { x: 50.0, y: 50.0 });
+        let requested = position.unwrap_or(CanvasPoint { x: 50.0, y: 50.0 });
+        // A newly opened file must not land on top of the nodes already on
+        // the canvas: shift it down until its card clears them, children
+        // included (the BOM layout gets the same treatment in add_bom_nodes).
+        let position = free_import_position(self.entity_graph_store.read(cx), requested);
         let Some(node_id) = self.entity_graph_store.update(cx, |store, cx| {
             // Assemblies carry both operations connectors, parts and
             // drawings the purple one only.

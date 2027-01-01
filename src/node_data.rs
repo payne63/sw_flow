@@ -92,6 +92,19 @@ impl NodeData {
         }
     }
 
+    /// True when this node is an assembly: a file node of kind Assembly or
+    /// a BOM sub-assembly. The wire-drop menu uses it to offer the
+    /// multi-DXF export on the orange connector of assemblies only.
+    pub(crate) fn is_assembly_node(&self) -> bool {
+        match self {
+            Self::SolidWorksInput { file_kind, .. } => {
+                matches!(file_kind, SolidWorksFileKind::Assembly)
+            }
+            Self::BomComponent { is_assembly, .. } => *is_assembly,
+            Self::Operation { .. } | Self::Group { .. } => false,
+        }
+    }
+
     /// Header and accent colors from the Jellyflow shader demo. The outer
     /// card is dark for every category; these colors paint its header, badges
     /// and connection dots.
@@ -334,10 +347,11 @@ impl SolidWorksFileKind {
             // wire-drop menu, which knows the node's sheet-metal flag.
             Self::Part => &[OperationKind::Step, OperationKind::Plans],
             Self::Drawing => &[OperationKind::Pdf, OperationKind::Dxf, OperationKind::Print],
-            // The flat parts list is not a per-file-kind operation: it is
-            // built from the whole graph, so the wire-drop menu offers it on
-            // the orange connector (source node + children) only.
-            Self::Assembly => &[OperationKind::Step, OperationKind::Plans, OperationKind::DxfCreation],
+            // The flat parts list and the multi-DXF export are not
+            // per-file-kind operations: they run on the source's children,
+            // so the wire-drop menu offers them on the orange connector
+            // (source node + children) only.
+            Self::Assembly => &[OperationKind::Step, OperationKind::Plans],
         }
     }
 }

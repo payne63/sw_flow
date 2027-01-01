@@ -1,6 +1,7 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::{
-    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, search_nodes, show_message_dialog,
+    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, orange_connector_entries,
+    search_nodes, show_message_dialog,
 };
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{
@@ -14,11 +15,11 @@ use crate::renderer::{
     create_node_renderer_with_derived_branches, edge_style, node_is_operation,
 };
 use crate::workflow::{
-    assembly_node_ports, branch_lineage, file_node_ports, operation_node_ports,
-    sheet_metal_paths_under, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH,
-    CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
-    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
-    SOLIDWORKS_NODE_WIDTH,
+    assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
+    free_import_position, operation_node_ports, sheet_metal_paths_under, workflow_ports,
+    BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
+    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
+    OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
@@ -3344,7 +3345,10 @@ fn loading_a_saved_graph_replaces_the_canvas_content(cx: &mut gpui_kit::TestAppC
 #[test]
 fn operation_labels_round_trip_and_file_kind_operations() {
     let operations = SolidWorksFileKind::Assembly.operations();
-    assert!(operations.contains(&OperationKind::DxfCreation));
+    // The multi-DXF export runs on the source's children: the wire-drop menu
+    // offers it on the orange connector of assemblies only, so it is not in
+    // the per-file-kind list (the purple node-only connector never shows it).
+    assert!(!operations.contains(&OperationKind::DxfCreation));
     // The flat parts list is not a per-file-kind operation: the wire-drop
     // menu offers it on the orange connector only (it covers the whole graph).
     assert!(!operations.contains(&OperationKind::FlatListCreation));
@@ -3855,4 +3859,224 @@ fn clicking_the_search_field_focuses_it(cx: &mut gpui_kit::TestAppContext) {
     // Note: the caret itself only paints when the window is active at the OS
     // level, which headless test windows never are — its visibility comes
     // from the light field background against the light theme's dark caret.
+}
+
+/// Collision helper: a rect already clear of every obstacle is not moved,
+/// an overlapping one lands `gap` below the obstacle, and chained obstacles
+/// are cleared one pass at a time.
+#[test]
+fn downward_shift_to_clear_moves_only_overlapping_rects() {
+    let obstacle = (50.0, 50.0, 220.0, 90.0);
+    // Clear rect: no shift.
+    assert_eq!(
+        downward_shift_to_clear((50.0, 200.0, 220.0, 90.0), &[obstacle], 40.0),
+        0.0
+    );
+    // Disjoint horizontally: no shift even at the same height.
+    assert_eq!(
+        downward_shift_to_clear((400.0, 50.0, 220.0, 90.0), &[obstacle], 40.0),
+        0.0
+    );
+    // Exact overlap: lands gap below the obstacle.
+    assert_eq!(
+        downward_shift_to_clear((50.0, 50.0, 220.0, 90.0), &[obstacle], 40.0),
+        130.0
+    );
+    // Chained obstacles: the first pass lands on the second one, and the
+    // scan repeats until the rect is fully clear.
+    let stacked = [obstacle, (50.0, 180.0, 220.0, 90.0)];
+    assert_eq!(
+        downward_shift_to_clear((50.0, 50.0, 220.0, 90.0), &stacked, 40.0),
+        260.0
+    );
+}
+
+/// A newly imported file node is shifted down when its requested spot is
+/// already occupied, and keeps the requested spot when it is free.
+#[test]
+fn free_import_position_avoids_existing_nodes() {
+    let mut store = CanvasStore::new(Graph::new());
+    store
+        .add_node(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(50.0, 50.0),
+                NodeData::input(PathBuf::from("first.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    // Occupied spot: shifted below the existing card, gap included.
+    let shifted = free_import_position(&store, CanvasPoint::new(50.0, 50.0));
+    assert_eq!(shifted.x, 50.0);
+    assert_eq!(
+        shifted.y,
+        50.0 + SOLIDWORKS_NODE_HEIGHT + BOM_VERTICAL_GAP
+    );
+    // Free spot: kept as requested.
+    let free = free_import_position(&store, CanvasPoint::new(600.0, 400.0));
+    assert_eq!(free.x, 600.0);
+    assert_eq!(free.y, 400.0);
+}
+
+/// BOM children are shifted down as a whole when their layout would land
+/// on nodes already in the store; the requested origin is kept when the
+/// area is free (covered by every other add_bom_nodes test).
+#[test]
+fn add_bom_nodes_shifts_the_layout_clear_of_existing_nodes() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from("assembly.sldasm")),
+        ))
+        .unwrap();
+    // Obstacle sitting exactly where the first child card would land.
+    store
+        .add_node(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(300.0, 50.0),
+                NodeData::input(PathBuf::from("other.SLDPRT")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+        )
+        .unwrap();
+    let assembly = sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![component("Bolt", "bolt@Root", false, vec![])],
+    };
+    add_bom_nodes(
+        &mut store,
+        assembly_node,
+        assembly,
+        CanvasPoint::new(300.0, 50.0),
+    )
+    .unwrap();
+    let child = store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| matches!(node.data, NodeData::BomComponent { .. }))
+        .expect("BOM child missing");
+    // Pushed below the obstacle, gap included, x unchanged.
+    assert_eq!(child.pos.x, 300.0);
+    assert_eq!(
+        child.pos.y,
+        50.0 + SOLIDWORKS_NODE_HEIGHT + BOM_VERTICAL_GAP
+    );
+}
+
+/// The orange connector of an assembly always offers the multi-DXF export
+/// and the flat parts list, even when the per-file-kind intersection would
+/// drop the DXF entry; other sources get the flat list only. Existing
+/// entries are never duplicated.
+#[test]
+fn orange_connector_entries_offers_dxf_and_flat_list_on_assemblies() {
+    let step = (OperationKind::Step, OperationKind::Step.label());
+    let plans = (OperationKind::Plans, OperationKind::Plans.label());
+    // Assembly source: both entries appended, DXF before the flat list.
+    let mut entries = vec![step, plans];
+    orange_connector_entries(&mut entries, true);
+    assert_eq!(
+        entries.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        vec![
+            OperationKind::Step,
+            OperationKind::Plans,
+            OperationKind::DxfCreation,
+            OperationKind::FlatListCreation,
+        ]
+    );
+    assert_eq!(entries[2].1, "Creation des DXF");
+    // Non-assembly source (group, part): flat list only.
+    let mut entries = vec![step, plans];
+    orange_connector_entries(&mut entries, false);
+    assert_eq!(
+        entries.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+        vec![
+            OperationKind::Step,
+            OperationKind::Plans,
+            OperationKind::FlatListCreation,
+        ]
+    );
+    // An existing DXF entry (tôle intersection) is kept, not duplicated.
+    let mut entries = vec![step, (OperationKind::DxfCreation, "Creation DXF unique")];
+    orange_connector_entries(&mut entries, true);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|(kind, _)| *kind == OperationKind::DxfCreation)
+            .count(),
+        1
+    );
+    assert_eq!(entries[1].1, "Creation DXF unique");
+}
+
+/// `is_assembly_node` recognizes assembly file nodes and BOM sub-assemblies,
+/// and rejects parts, drawings, groups and operation nodes.
+#[test]
+fn is_assembly_node_distinguishes_assembly_nodes() {
+    assert!(NodeData::input(PathBuf::from("asm.SLDASM")).is_assembly_node());
+    assert!(!NodeData::input(PathBuf::from("part.SLDPRT")).is_assembly_node());
+    assert!(!NodeData::input(PathBuf::from("draw.SLDDRW")).is_assembly_node());
+    let mut store = CanvasStore::new(Graph::new());
+    let root = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from("asm.SLDASM")),
+        ))
+        .unwrap();
+    add_bom_nodes(
+        &mut store,
+        root,
+        sw_file_direct_acces::Assembly {
+            name: "Root".to_owned(),
+            configuration: "Default".to_owned(),
+            configurations: vec!["Default".to_owned()],
+            properties: CustomProperties::new(),
+            components: vec![
+                component("Sub", "sub@Root", true, vec![]),
+                component("Bolt", "bolt@Root", false, vec![]),
+            ],
+        },
+        CanvasPoint::new(300.0, 0.0),
+    )
+    .unwrap();
+    let sub = store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| node.data.display_name() == "Sub")
+        .expect("sub-assembly missing");
+    assert!(sub.data.is_assembly_node());
+    let bolt = store
+        .graph()
+        .nodes
+        .values()
+        .find(|node| node.data.display_name() == "Bolt")
+        .expect("part missing");
+    assert!(!bolt.data.is_assembly_node());
+    // Groups and operation nodes are never assemblies.
+    assert!(!NodeData::Group {
+        label: "G".to_owned(),
+        source_paths: vec![],
+    }
+    .is_assembly_node());
+    assert!(!NodeData::Operation {
+        include_children: false,
+        label: "OP".to_owned(),
+        source_paths: vec![],
+    }
+    .is_assembly_node());
 }

@@ -1,7 +1,7 @@
 use crate::node_data::NodeData;
 use crate::workflow::{
-    assembly_node_ports, file_node_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH,
-    BOM_VERTICAL_GAP, CanvasStore,
+    assembly_node_ports, collision_obstacles, downward_shift_to_clear, file_node_ports,
+    BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
 };
 use jellyflow::*;
 use std::collections::HashMap;
@@ -165,7 +165,29 @@ pub(crate) fn add_bom_nodes(
     assembly: sw_file_direct_acces::Assembly,
     origin: CanvasPoint,
 ) -> Result<(), StoreError> {
-    let layout = layout_bom(assembly.components, origin);
+    let mut layout = layout_bom(assembly.components, origin);
+    // Shift the whole layout down until it clears every node already in
+    // the store: importing a file while another one is open must not drop
+    // the new children on top of the existing cluster.
+    if !layout.is_empty() {
+        let obstacles = collision_obstacles(store);
+        let min_x = layout.iter().fold(f32::INFINITY, |acc, node| acc.min(node.x));
+        let min_y = layout.iter().fold(f32::INFINITY, |acc, node| acc.min(node.y));
+        let max_x = layout
+            .iter()
+            .fold(f32::NEG_INFINITY, |acc, node| acc.max(node.x + BOM_NODE_WIDTH));
+        let max_y = layout
+            .iter()
+            .fold(f32::NEG_INFINITY, |acc, node| acc.max(node.y + BOM_NODE_HEIGHT));
+        let shift = downward_shift_to_clear(
+            (min_x, min_y, max_x - min_x, max_y - min_y),
+            &obstacles,
+            BOM_VERTICAL_GAP,
+        );
+        for node in &mut layout {
+            node.y += shift;
+        }
+    }
     store.transaction(|transaction| {
         let mut node_ids = Vec::with_capacity(layout.len());
         for item in &layout {

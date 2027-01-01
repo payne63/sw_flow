@@ -215,3 +215,83 @@ pub(crate) fn sheet_metal_paths_under(
         .filter(|path| seen.insert(path.to_lowercase()))
         .collect()
 }
+
+/// Visible rect `(x, y, width, height)` of a graph node for collision
+/// checks: its canvas position (top-left) plus its authored size, falling
+/// back to the file-node size for auto-sized nodes. Hidden nodes occupy no
+/// visible space and are skipped.
+pub(crate) fn node_collision_rect(node: &Node<NodeData>) -> Option<(f32, f32, f32, f32)> {
+    if node.hidden {
+        return None;
+    }
+    let extent = |axis: &AxisSize, fallback: f32| match axis {
+        AxisSize::Fixed { value } => *value,
+        AxisSize::Range { min, .. } => min.unwrap_or(fallback),
+        AxisSize::Auto => fallback,
+    };
+    let width = extent(&node.sizing.width, BOM_NODE_WIDTH);
+    let height = extent(&node.sizing.height, BOM_NODE_HEIGHT);
+    (width > 0.0 && height > 0.0).then(|| (node.pos.x, node.pos.y, width, height))
+}
+
+/// Collision rects of every visible node currently in the store.
+pub(crate) fn collision_obstacles(store: &CanvasStore) -> Vec<(f32, f32, f32, f32)> {
+    store
+        .graph()
+        .nodes
+        .values()
+        .filter_map(node_collision_rect)
+        .collect()
+}
+
+/// Total downward shift moving the rect `(x, y, w, h)` clear of every
+/// obstacle, landing `gap` below each obstacle it overlaps. Returns 0.0
+/// when the rect is already clear. The scan repeats because clearing one
+/// obstacle can land on another one further down; it converges because
+/// each pass moves the rect strictly below at least one obstacle.
+pub(crate) fn downward_shift_to_clear(
+    rect: (f32, f32, f32, f32),
+    obstacles: &[(f32, f32, f32, f32)],
+    gap: f32,
+) -> f32 {
+    let (x, y, w, h) = rect;
+    let mut total = 0.0f32;
+    for _ in 0..64 {
+        let top = y + total;
+        let mut shift = 0.0f32;
+        for &(ox, oy, ow, oh) in obstacles {
+            let overlap_x = x < ox + ow && ox < x + w;
+            let overlap_y = top < oy + oh && oy < top + h;
+            if overlap_x && overlap_y {
+                shift = shift.max(oy + oh + gap - top);
+            }
+        }
+        if shift <= 0.0 {
+            break;
+        }
+        total += shift;
+    }
+    total
+}
+
+/// Position for a newly imported file node: the requested spot, shifted
+/// down until its card clears every node already on the canvas, so opening
+/// a file while another one is open never stacks the two nodes on the
+/// same spot.
+pub(crate) fn free_import_position(store: &CanvasStore, requested: CanvasPoint) -> CanvasPoint {
+    let obstacles = collision_obstacles(store);
+    let shift = downward_shift_to_clear(
+        (
+            requested.x,
+            requested.y,
+            SOLIDWORKS_NODE_WIDTH,
+            SOLIDWORKS_NODE_HEIGHT,
+        ),
+        &obstacles,
+        BOM_VERTICAL_GAP,
+    );
+    CanvasPoint {
+        x: requested.x,
+        y: requested.y + shift,
+    }
+}
