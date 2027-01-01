@@ -340,6 +340,22 @@ impl OperationKind {
         }
     }
 
+    /// UTF-8 icon shown in front of the operation's entry in the creation
+    /// menu, chosen with the user. Presentational only: the label stored on
+    /// the created node stays clean, so Process dispatch keeps matching it.
+    /// Emoji-range codepoints render through the Windows menu font.
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Step => "\u{2B21}",
+            Self::Dxf | Self::DxfCreation => "\u{270E}",
+            Self::Plans => "\u{1F50D}\u{FE0E}",
+            Self::Pdf => "\u{1F4C4}",
+            Self::Print => "\u{2399}",
+            Self::FlatListCreation => "\u{25A4}",
+            Self::MissingPlans => "\u{2297}",
+        }
+    }
+
     /// Every label that maps back to this kind when Process is clicked. The
     /// DXF menu label varies with the source (a lone tôle exports one DXF, an
     /// assembly one per component), and older saved graphs may carry previous

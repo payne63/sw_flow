@@ -30,6 +30,7 @@ use crate::workflow::{
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
     SOLIDWORKS_NODE_WIDTH,
 };
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
     BranchConnectorStyle, BranchLayoutMode, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
@@ -3472,6 +3473,85 @@ fn operation_labels_round_trip_and_file_kind_operations() {
         assert_eq!(OperationKind::from_label(kind.label()), Some(kind));
     }
     assert_eq!(OperationKind::from_label("Inexistant"), None);
+}
+
+/// The menu icon table agreed with the user: each kind prefixes its menu
+/// entry with this glyph while the stored label stays clean.
+#[test]
+fn operation_kind_icons_match_the_agreed_table() {
+    for (kind, icon) in [
+        (OperationKind::Step, "\u{2B21}"),
+        (OperationKind::Dxf, "\u{270E}"),
+        (OperationKind::Plans, "\u{1F50D}\u{FE0E}"),
+        (OperationKind::Pdf, "\u{1F4C4}"),
+        (OperationKind::Print, "\u{2399}"),
+        (OperationKind::DxfCreation, "\u{270E}"),
+        (OperationKind::FlatListCreation, "\u{25A4}"),
+        (OperationKind::MissingPlans, "\u{2297}"),
+    ] {
+        assert_eq!(kind.icon(), icon, "icon of {kind:?}");
+    }
+}
+
+/// The operation menu is drawn by the app: storing it in the editor state
+/// renders it anchored at the drop point, and its items show up in the
+/// window's accessibility snapshots.
+#[gpui_kit::test]
+fn operation_menu_renders_its_items(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    // Store an open menu in the editor state, anchored at a known point.
+    ui.update(|window, cx| {
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.item(PopupMenuItem::new("⬡ Creation STEP"))
+                .item(PopupMenuItem::new("🔍 Recherche des plans"))
+        });
+        editor.update(cx, |this, cx| {
+            let subscription = cx.subscribe(&menu, |this, _, _: &gpui_kit::DismissEvent, cx| {
+                this.operation_menu = None;
+                cx.notify();
+            });
+            this.operation_menu = Some((
+                menu,
+                gpui_kit::point(gpui_kit::px(120.0), gpui_kit::px(120.0)),
+                subscription,
+            ));
+            cx.notify();
+        });
+    });
+    ui.refresh().unwrap();
+
+    let labels: Vec<String> = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .filter_map(|snapshot| snapshot.label().map(str::to_owned))
+                .collect()
+        })
+        .unwrap();
+    assert!(
+        labels.iter().any(|label| label.contains("Creation STEP")),
+        "menu item missing from snapshots: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("Recherche des plans")),
+        "second menu item missing from snapshots: {labels:?}"
+    );
 }
 
 #[test]

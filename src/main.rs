@@ -24,6 +24,13 @@ fn main() {
             // palette-driven widgets rendered on white. Keep the whole
             // application on the dark theme.
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            // Align every popover surface (the operation menu, hover cards)
+            // with the #2C2C2C of the info popups: swap the dark theme's
+            // popover color, then reload so every derived token follows.
+            let mut dark = (*gpui_kit::component::Theme::global(cx).dark_theme).clone();
+            dark.colors.popover = Some("#2C2C2C".into());
+            gpui_kit::component::Theme::global_mut(cx).dark_theme = std::rc::Rc::new(dark);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // Wide enough for the top strip at its 16px font: the OS default
             // width would clip the search field off the right edge.
             let options = WindowOptions {

@@ -28,7 +28,7 @@ use gpui_kit::base::input::{Input, InputEditorStyle, InputEvent, InputState};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::{DialogClose, DialogContent, DialogFooter};
-use gpui_kit::component::native_menu::NativeMenu;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
 use gpui_kit::*;
 use jellyflow::*;
@@ -219,6 +219,10 @@ pub(crate) struct SwFlowEditor {
     /// an `overflow_hidden` container sized to the bar, which clips anything
     /// outside the bar bounds.
     pub(crate) hovered_selection_label: Option<String>,
+    /// Open operation-creation menu: the popup entity, its anchor position in
+    /// window coordinates, and the subscription that clears this state when
+    /// the menu dismisses (dropped with the state, which unsubscribes).
+    pub(crate) operation_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     /// Current stage message of each running operation node, shown on the
     /// node's card while its Process action runs on a worker thread.
     operation_stages: HashMap<NodeId, String>,
@@ -513,6 +517,7 @@ impl SwFlowEditor {
             search_hits: 0,
             move_children_with_parent: true,
             hovered_selection_label: None,
+            operation_menu: None,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
@@ -1148,23 +1153,38 @@ impl SwFlowEditor {
             return;
         }
 
-        let mut menu = NativeMenu::new();
-        for (operation, label) in entries {
-            menu = menu.menu(
-                label.to_owned(),
-                Box::new(CreateOperationNode {
-                    source: drop.from.node,
-                    source_port: from_port,
-                    include_children,
-                    position: drop.canvas_pos,
-                    operation,
-                    label,
-                }),
-            );
-        }
-
+        // The menu is drawn by the app rather than natively: its text size is
+        // under our control (the OS menu font capped the icon size) and it
+        // sizes to its content instead of reserving emoji glyph widths.
+        let focus = self.focus_handle.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu.action_context(focus);
+            for (operation, label) in entries {
+                // The icon prefixes the menu entry only: the action keeps the
+                // clean label, which is what the created node stores and what
+                // Process dispatch matches.
+                menu = menu.item(
+                    PopupMenuItem::new(format!("{} {}", operation.icon(), label)).action(Box::new(
+                        CreateOperationNode {
+                            source: drop.from.node,
+                            source_port: from_port,
+                            include_children,
+                            position: drop.canvas_pos,
+                            operation,
+                            label,
+                        },
+                    )),
+                );
+            }
+            menu
+        });
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.operation_menu = None;
+            cx.notify();
+        });
         self.focus_handle.focus(window, cx);
-        menu.show(window.mouse_position(), window, cx);
+        self.operation_menu = Some((menu, window.mouse_position(), subscription));
+        cx.notify();
     }
 
     fn create_operation_node(
@@ -2818,6 +2838,14 @@ impl Render for SwFlowEditor {
                     .text_color(hsla(0.61, 0.16, 0.93, 1.0))
                     .whitespace_nowrap()
                     .child(label.clone())
+            }))
+            // Open operation-creation menu, anchored at the drop point. The
+            // text size is set here — the theme fixes none — so icons and
+            // labels grow together, larger than the native menu's OS font.
+            .children(self.operation_menu.as_ref().map(|(menu, position, _)| {
+                div()
+                    .text_size(px(15.))
+                    .child(deferred(anchored().position(*position).child(menu.clone())))
             }))
     }
 }
