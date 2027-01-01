@@ -6227,6 +6227,49 @@ fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppC
     });
 }
 
+/// The "Afficher après opération" checkbox starts on and toggles the flag
+/// both ways. The OS opening itself is not exercised here: it would launch
+/// real applications on the test machine.
+#[gpui_kit::test]
+fn show_after_operation_checkbox_toggles_the_flag(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    // On by default.
+    ui.read(|cx| {
+        assert!(editor.read(cx).show_after_operation);
+    });
+
+    // Toggling off, then back on.
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_show_after_operation(window, cx);
+        });
+    });
+    ui.read(|cx| {
+        assert!(!editor.read(cx).show_after_operation);
+    });
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_show_after_operation(window, cx);
+        });
+    });
+    ui.read(|cx| {
+        assert!(editor.read(cx).show_after_operation);
+    });
+}
+
 /// Deleting the selected node with the bar's cross clears the hovered
 /// tooltip label: the button is destroyed without its hover-end ever
 /// firing, which used to leave the "Supprimer" tooltip stuck on screen.

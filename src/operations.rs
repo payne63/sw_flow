@@ -188,3 +188,23 @@ pub(crate) fn run_open_file(file_path: &str) -> Result<(), String> {
     drop(apartment);
     result
 }
+
+/// Open a file or folder with the OS default handler — Excel for workbooks,
+/// Explorer for folders. Used by the "Afficher après opération" checkbox
+/// when an operation finishes: fire-and-forget, without a console window
+/// flash, and never for the DXF files themselves (the caller chooses what
+/// to pass).
+pub(crate) fn open_with_os(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let path = path.to_string_lossy().into_owned();
+    let _ = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("start")
+        .arg("")
+        .arg(&path)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}

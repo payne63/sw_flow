@@ -5,8 +5,8 @@ use crate::flatlist::{
 };
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
-    DxfCreationOutcome, StepCreationOutcome, find_plan_files, run_dxf_creation, run_open_file,
-    run_step_creation,
+    DxfCreationOutcome, StepCreationOutcome, find_plan_files, open_with_os, run_dxf_creation,
+    run_open_file, run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{
@@ -213,6 +213,10 @@ pub(crate) struct SwFlowEditor {
     /// carries its whole branch subtree (children, grandchildren…). Mirrored
     /// into the canvas profile's `gestures.carry_branch_subtree`.
     pub(crate) move_children_with_parent: bool,
+    /// Top-strip checkbox (on by default): when an operation finishes, open
+    /// the files and folders it created — Excel workbooks and output
+    /// folders — with the OS default handler, but never the DXF files.
+    pub(crate) show_after_operation: bool,
     /// Label of the selection bar button currently hovered, if any: the
     /// editor renders its tooltip near the cursor. The tooltip cannot live
     /// inside the canvas selection overlay — jellyflow wraps that overlay in
@@ -516,6 +520,7 @@ impl SwFlowEditor {
             search_input,
             search_hits: 0,
             move_children_with_parent: true,
+            show_after_operation: true,
             hovered_selection_label: None,
             operation_menu: None,
             operation_stages: HashMap::new(),
@@ -1264,6 +1269,18 @@ impl SwFlowEditor {
     /// branch subtree. The flag is mirrored into the canvas profile at
     /// runtime; while it is on, holding Alt at pointer-down still detaches a
     /// single card (jellyflow's `alt_disables_drag_carry`).
+    /// Top-strip checkbox: open the files and folders an operation created
+    /// (Excel workbooks, output folders — never the DXF files) with the OS
+    /// default handler once it finishes.
+    pub(crate) fn toggle_show_after_operation(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_after_operation = !self.show_after_operation;
+        cx.notify();
+    }
+
     pub(crate) fn toggle_move_children_with_parent(
         &mut self,
         _window: &mut Window,
@@ -1724,6 +1741,14 @@ impl SwFlowEditor {
                     lines.push("Échecs :".to_owned());
                     lines.extend(outcome.failures);
                 }
+                if self.show_after_operation {
+                    // Open the recap workbook and the output folder — never
+                    // the DXF files themselves.
+                    if let Ok(excel) = &outcome.quantity_excel {
+                        open_with_os(excel);
+                    }
+                    open_with_os(&outcome.output_directory);
+                }
                 show_message_dialog(window, cx, "Creation Dxf terminée", lines);
             }
             Err(error) => {
@@ -1902,15 +1927,20 @@ impl SwFlowEditor {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(path) => show_message_dialog(
-                window,
-                cx,
-                "Extraction à plat terminée",
-                vec![format!(
-                    "{row_count} référence(s) écrite(s) dans « {} ».",
-                    path.display()
-                )],
-            ),
+            Ok(path) => {
+                show_message_dialog(
+                    window,
+                    cx,
+                    "Extraction à plat terminée",
+                    vec![format!(
+                        "{row_count} référence(s) écrite(s) dans « {} ».",
+                        path.display()
+                    )],
+                );
+                if self.show_after_operation {
+                    open_with_os(&path);
+                }
+            }
             Err(error) => {
                 eprintln!("Extraction à plat impossible : {error}");
                 show_message_dialog(window, cx, "Extraction à plat impossible", vec![error]);
@@ -2012,15 +2042,20 @@ impl SwFlowEditor {
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(path) => show_message_dialog(
-                window,
-                cx,
-                "Liste des plans manquant terminée",
-                vec![format!(
-                    "{row_count} fichier(s) sans plan écrit(s) dans « {} ».",
-                    path.display()
-                )],
-            ),
+            Ok(path) => {
+                show_message_dialog(
+                    window,
+                    cx,
+                    "Liste des plans manquant terminée",
+                    vec![format!(
+                        "{row_count} fichier(s) sans plan écrit(s) dans « {} ».",
+                        path.display()
+                    )],
+                );
+                if self.show_after_operation {
+                    open_with_os(&path);
+                }
+            }
             Err(error) => {
                 eprintln!("Liste des plans manquant impossible : {error}");
                 show_message_dialog(
@@ -2612,6 +2647,43 @@ fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .child(label)
 }
 
+/// Square top-strip button showing a large UTF-8 icon instead of a text
+/// label. The label lives in the tooltip rendered near the cursor while
+/// hovered — the same mechanism as the selection bar buttons — and in the
+/// aria label, which is what accessibility snapshots and tests match.
+fn strip_icon_button(
+    cx: &mut Context<SwFlowEditor>,
+    id: &'static str,
+    icon: &'static str,
+    tooltip: &'static str,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(32.0))
+        .h(px(30.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .active(|style| style.bg(rgba(0x94a4dc58)))
+        .rounded(px(6.0))
+        .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
+        .text_size(px(20.0))
+        .line_height(px(20.0))
+        .text_color(rgb(0x9FB3C8))
+        .cursor_pointer()
+        .aria_label(tooltip)
+        .child(icon)
+        .on_hover(cx.listener(move |this, hovered, _, cx| {
+            if *hovered {
+                this.hovered_selection_label = Some(tooltip.to_owned());
+            } else if this.hovered_selection_label.as_deref() == Some(tooltip) {
+                this.hovered_selection_label = None;
+            }
+            cx.notify();
+        }))
+}
+
 impl Render for SwFlowEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_undo, can_redo) = {
@@ -2669,36 +2741,33 @@ impl Render for SwFlowEditor {
                             .overflow_x_scroll()
                             .gap(px(6.0))
                             .child(
-                                strip_button("open-document", "Ouvrir un document…").on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                strip_icon_button(cx, "open-document", "\u{2934}", "Ouvrir un document…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_document(&OpenDocument, window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                strip_button("load-graph", "Charger graph…").on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                strip_icon_button(cx, "load-graph", "\u{2193}", "Charger un graphe…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.load_graph(&LoadGraph, window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                strip_button("save-graph", "Sauvegarder graph…").on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                strip_icon_button(cx, "save-graph", "\u{2191}", "Sauvegarder le graphe…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_graph(&SaveGraph, window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(separator())
                             .child(
-                                strip_button("undo", "Annuler")
+                                strip_icon_button(cx, "undo", "\u{21B6}", "Annuler")
                                     .opacity(if can_undo { 1.0 } else { 0.4 })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.undo(&Undo, window, cx);
                                     })),
                             )
                             .child(
-                                strip_button("redo", "Rétablir")
+                                strip_icon_button(cx, "redo", "\u{21B7}", "Rétablir")
                                     .opacity(if can_redo { 1.0 } else { 0.4 })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.redo(&Redo, window, cx);
@@ -2706,11 +2775,10 @@ impl Render for SwFlowEditor {
                             )
                             .child(separator())
                             .child(
-                                strip_button("fit-view", "Ajuster la vue").on_click(
-                                    cx.listener(|this, _, window, cx| {
+                                strip_icon_button(cx, "fit-view", "\u{2922}", "Ajuster la vue")
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.fit_view(window, cx);
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(separator())
                             .child(
@@ -2766,6 +2834,60 @@ impl Render for SwFlowEditor {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(0x9FB3C8))
                                             .child("Déplacer avec les enfants"),
+                                    ),
+                            )
+                            .child(
+                                // Checkbox: when an operation finishes, open
+                                // the Excel workbooks and output folders it
+                                // created with the OS default handler — but
+                                // never the DXF files themselves.
+                                div()
+                                    .id("show-after-operation")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(7.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_show_after_operation(window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(3.0))
+                                            .border_1()
+                                            .border_color(if self.show_after_operation {
+                                                rgb(0x66B8F6)
+                                            } else {
+                                                rgb(0x9FB3C8)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .children(self.show_after_operation.then(|| {
+                                                div()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded(px(2.0))
+                                                    .bg(rgb(0x66B8F6))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            // Same font and ink as the strip
+                                            // buttons.
+                                            .text_size(px(16.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x9FB3C8))
+                                            .child("Afficher après opération"),
                                     ),
                             )
                             .child(separator())
