@@ -6,12 +6,14 @@ pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
 pub(crate) const INPUT_PORT_KEY: &str = "in";
 pub(crate) const OUTPUT_PORT_KEY: &str = "out";
-/// Dedicated operations connector: the purple dot below the hierarchy-side
-/// `out` dot. Only a wire dragged from this port opens the operation menu,
-/// so adding operations stays independent from the hierarchy connector.
+/// Operations connector for the source node only: the purple dot below the
+/// hierarchy-side `out` dot. A wire dragged from it opens the operation menu
+/// and the created operation node applies to the source node alone.
 pub(crate) const OPERATION_PORT_KEY: &str = "op";
-/// Second operations connector: the orange dot below the purple one. A wire
-/// dragged from it opens the same operation menu as the purple port.
+/// Operations connector for the source node and all its children: the orange
+/// dot below the purple one. A wire dragged from it opens the same operation
+/// menu, and the created (orange) operation node covers the source node's
+/// whole branch lineage.
 pub(crate) const OPERATION_ORANGE_PORT_KEY: &str = "op_orange";
 
 /// True for the port keys that open the operation menu when a wire is
@@ -20,53 +22,109 @@ pub(crate) fn is_operation_port_key(key: &str) -> bool {
     key == OPERATION_PORT_KEY || key == OPERATION_ORANGE_PORT_KEY
 }
 
-pub(crate) fn workflow_ports(node: NodeId) -> [Port; 4] {
+/// Operation ports a node type carries: assemblies have both connectors
+/// (purple for the node alone, orange for the node and its children), parts
+/// and drawings purple only, groups orange only.
+fn desired_operation_ports(data: &NodeData) -> (bool, bool) {
+    match data {
+        NodeData::SolidWorksInput { file_kind, .. } => (
+            true,
+            matches!(file_kind, SolidWorksFileKind::Assembly),
+        ),
+        NodeData::BomComponent { is_assembly, .. } => (true, *is_assembly),
+        NodeData::Group { .. } => (false, true),
+        NodeData::Operation { .. } => (false, false),
+    }
+}
+
+/// Ports of a file node that is not an assembly (part, drawing): the purple
+/// operations connector only. The hierarchy-side dots stay on the card as
+/// pure decoration — the derived branch lines attach at side centers, not at
+/// ports — so dragging them moves the node instead of starting a wire.
+pub(crate) fn file_node_ports(node: NodeId) -> [Port; 1] {
+    [Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right)]
+}
+
+/// Ports of an assembly file node: both operations connectors, purple (node
+/// alone) and orange (node + children).
+pub(crate) fn assembly_node_ports(node: NodeId) -> [Port; 2] {
+    [
+        Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
+        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+            .with_side(HandlePosition::Right),
+    ]
+}
+
+/// Ports of a group node: the hierarchy `in`/`out` ports and the orange
+/// operations connector. A group stands for all its members, so it carries
+/// no purple node-only connector.
+pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
     [
         Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
         Port::new(node, OUTPUT_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
-        Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
         Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
             .with_side(HandlePosition::Right),
     ]
 }
 
-/// Ports of a file node (imported part or assembly, BOM component): the
-/// purple and orange operations connectors. The hierarchy-side dots stay on
-/// the card as pure decoration — the derived branch lines attach at side
-/// centers, not at ports — so dragging them moves the node instead of
-/// starting a wire. Operation and group nodes keep the full [`workflow_ports`]
-/// set.
-pub(crate) fn file_node_ports(node: NodeId) -> [Port; 2] {
-    [
-        Port::new(node, OPERATION_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
-        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
-            .with_side(HandlePosition::Right),
-    ]
-}
-
-/// Adds the orange operations port to every node that carries the purple one
-/// but not the orange one yet. Save files written before the orange
-/// connector existed would load without it otherwise.
-pub(crate) fn ensure_orange_operation_ports(graph: &mut Graph<NodeData, (), ()>) {
-    let missing: Vec<NodeId> = graph
-        .nodes
-        .keys()
-        .filter(|node| {
-            let mut has_purple = false;
-            let mut has_orange = false;
-            for port in graph.ports.values().filter(|port| port.node == **node) {
-                has_purple |= port.key == OPERATION_PORT_KEY;
-                has_orange |= port.key == OPERATION_ORANGE_PORT_KEY;
+/// Brings the operations ports of a loaded graph in line with
+/// [`desired_operation_ports`]: missing ports are added, unexpected ones are
+/// removed, and edges anchored to a removed port are re-anchored to the
+/// node's remaining operations port. Save files written under older port
+/// rules would otherwise load with stale connectors.
+pub(crate) fn migrate_operation_ports(graph: &mut Graph<NodeData, (), ()>) {
+    let mut additions: Vec<(NodeId, &'static str)> = Vec::new();
+    let mut removals: Vec<(NodeId, PortId, &'static str)> = Vec::new();
+    for (node_id, node) in &graph.nodes {
+        let (want_purple, want_orange) = desired_operation_ports(&node.data);
+        let purple = graph
+            .ports
+            .values()
+            .find(|port| port.node == *node_id && port.key == OPERATION_PORT_KEY)
+            .map(|port| port.id);
+        let orange = graph
+            .ports
+            .values()
+            .find(|port| port.node == *node_id && port.key == OPERATION_ORANGE_PORT_KEY)
+            .map(|port| port.id);
+        if want_purple && purple.is_none() {
+            additions.push((*node_id, OPERATION_PORT_KEY));
+        }
+        if want_orange && orange.is_none() {
+            additions.push((*node_id, OPERATION_ORANGE_PORT_KEY));
+        }
+        if !want_purple {
+            if let Some(id) = purple {
+                removals.push((*node_id, id, OPERATION_ORANGE_PORT_KEY));
             }
-            has_purple && !has_orange
-        })
-        .copied()
-        .collect();
-    for node in missing {
-        graph.add_port(
-            Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
-                .with_side(HandlePosition::Right),
-        );
+        }
+        if !want_orange {
+            if let Some(id) = orange {
+                removals.push((*node_id, id, OPERATION_PORT_KEY));
+            }
+        }
+    }
+    for (node, key) in additions {
+        graph.add_port(Port::new(node, key, PortDirection::Out).with_side(HandlePosition::Right));
+    }
+    for (node, removed, reanchor_key) in removals {
+        let keep = graph
+            .ports
+            .values()
+            .find(|port| port.node == node && port.key == reanchor_key)
+            .map(|port| port.id);
+        let Some(keep) = keep else {
+            continue;
+        };
+        for edge in graph.edges.values_mut() {
+            if edge.source_anchor == EdgeAnchor::Port(removed) {
+                edge.source_anchor = EdgeAnchor::Port(keep);
+            }
+            if edge.target_anchor == EdgeAnchor::Port(removed) {
+                edge.target_anchor = EdgeAnchor::Port(keep);
+            }
+        }
+        graph.ports.remove(&removed);
     }
 }
 

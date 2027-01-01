@@ -1,6 +1,7 @@
 use crate::node_data::NodeData;
 use crate::workflow::{
-    file_node_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
+    assembly_node_ports, file_node_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH,
+    BOM_VERTICAL_GAP, CanvasStore,
 };
 use jellyflow::*;
 use std::collections::HashMap;
@@ -183,7 +184,13 @@ pub(crate) fn add_bom_nodes(
             .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
             .with_branch_parent(parent, item.sibling_order)
             .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
-            let node_id = transaction.add_node_with_ports(node, file_node_ports(NodeId::new()))?;
+            // Assemblies carry both operations connectors, parts the purple one.
+            let ports = if item.component.is_assembly {
+                assembly_node_ports(NodeId::new()).to_vec()
+            } else {
+                file_node_ports(NodeId::new()).to_vec()
+            };
+            let node_id = transaction.add_node_with_ports(node, ports)?;
             node_ids.push(node_id);
         }
         Ok(())

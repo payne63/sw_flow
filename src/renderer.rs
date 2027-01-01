@@ -1,4 +1,7 @@
-use crate::node_data::{NodeData, SolidWorksFileKind, description, operation_colors, part_number};
+use crate::node_data::{
+    NodeData, SolidWorksFileKind, description, operation_colors, operation_orange_colors,
+    part_number,
+};
 use crate::editor::SwFlowEditor;
 use crate::workflow::{
     CanvasStore, INPUT_PORT_KEY, OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY,
@@ -57,20 +60,30 @@ pub(crate) fn canvas_appearance() -> CanvasAppearance {
 }
 
 /// Style resolver for the canvas wires: the links that arrive at an operation
-/// node are drawn as a dashed line in the operation node's accent purple, so
-/// operation wires stay visually distinct from the green hierarchy branch
-/// lines. Every other wire keeps the default solid stroke.
+/// node are drawn as a dashed line in that node's accent color — purple for a
+/// node-only operation, orange for a node + children one — so operation wires
+/// stay visually distinct from the green hierarchy branch lines. Every other
+/// wire keeps the default solid stroke.
 pub(crate) fn edge_style(
     store: &Entity<CanvasStore>,
     target: &EdgeStyleTarget,
     cx: &App,
 ) -> jellyflow_gpui_kit::EdgeStyle {
     if let EdgeStyleTarget::Edge { target: node, .. } = target {
-        if node_is_operation(store.read(cx), *node) {
-            // Dashed wire in the operation node's accent purple, independent
+        let graph = store.read(cx);
+        if let Some(NodeData::Operation {
+            include_children, ..
+        }) = graph.graph().nodes.get(node).map(|node| &node.data)
+        {
+            // Dashed wire in the operation node's accent color, independent
             // from the green hierarchy branch lines.
+            let color = if *include_children {
+                operation_orange_colors().1
+            } else {
+                operation_colors().1
+            };
             return jellyflow_gpui_kit::EdgeStyle::new()
-                .with_color(operation_colors().1.into())
+                .with_color(color.into())
                 .with_dash(10., 5.0)
                 .with_cap(StrokeCap::Round);
         }
@@ -78,8 +91,9 @@ pub(crate) fn edge_style(
     jellyflow_gpui_kit::EdgeStyle::new()
 }
 
-/// True when `node` is an operation node: only the wires reaching those
-/// nodes switch to the dotted style.
+/// True when `node` is an operation node. Test helper: the wire styling now
+/// reads the node data directly to distinguish purple and orange operations.
+#[cfg(test)]
 pub(crate) fn node_is_operation(store: &CanvasStore, node: NodeId) -> bool {
     store
         .graph()
@@ -446,9 +460,24 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             dash: Some((scale(10.0), scale(5.0))),
             round_cap: true,
         };
+        let operation_orange_stub = WireStub {
+            color: operation_orange_colors().1.into(),
+            ..operation_stub
+        };
         let stub_for_edge = |edge: &Edge| {
-            if node_is_operation(graph, edge.target) {
-                operation_stub
+            if let Some(NodeData::Operation {
+                include_children, ..
+            }) = graph
+                .graph()
+                .nodes
+                .get(&edge.target)
+                .map(|node| &node.data)
+            {
+                if *include_children {
+                    operation_orange_stub
+                } else {
+                    operation_stub
+                }
             } else {
                 match edge.kind {
                     EdgeKind::Structural => structural_stub,
@@ -639,7 +668,9 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                 .absolute()
                 .inset_0()
                 .children(input_port.map(|port| {
-                    port_handle(port, HandlePosition::Left, OPERATION_INPUT_RATIO, operation_dot)
+                    // The input dot wears the operation node's own accent:
+                    // purple, or orange for a node + children operation.
+                    port_handle(port, HandlePosition::Left, OPERATION_INPUT_RATIO, accent_color)
                 }))
         } else {
             div()

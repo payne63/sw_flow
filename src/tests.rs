@@ -5,6 +5,7 @@ use crate::editor::{
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows, write_flat_parts_excel};
 use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, operation_colors,
+    operation_orange_colors,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
@@ -12,10 +13,11 @@ use crate::renderer::{
     create_node_renderer, create_node_renderer_with_derived_branches, edge_style, node_is_operation,
 };
 use crate::workflow::{
-    branch_lineage, file_node_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
-    BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY,
-    OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY,
-    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    assembly_node_ports, branch_lineage, file_node_ports, operation_node_ports,
+    sheet_metal_paths_under, workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH,
+    CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
+    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
+    SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
@@ -258,6 +260,7 @@ fn fixed_node_screen_size_follows_zoom(cx: &mut gpui_kit::TestAppContext) {
                 "operation",
                 CanvasPoint::new(600.0, 100.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
@@ -360,6 +363,7 @@ fn operation_nodes_have_a_single_left_input_port() {
                 "operation",
                 CanvasPoint::new(0.0, 0.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
@@ -388,6 +392,7 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
             "operation",
             CanvasPoint::new(0.0, 0.0),
             NodeData::Operation {
+                include_children: false,
                 label: "STEP".to_owned(),
                 source_paths: vec![PathBuf::from("assembly.sldasm")],
             },
@@ -402,6 +407,17 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
         .unwrap();
     assert!(node_is_operation(&store, operation));
     assert!(!node_is_operation(&store, part));
+    let orange_operation = store
+        .add_node(Node::new(
+            "operation",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::Operation {
+                include_children: true,
+                label: "STEP".to_owned(),
+                source_paths: vec![PathBuf::from("assembly.sldasm")],
+            },
+        ))
+        .unwrap();
     let store = cx.new(|_| store);
 
     cx.update(|cx| {
@@ -427,6 +443,11 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
         assert_eq!(operation_style.color, Some(operation_colors().1.into()));
         assert_eq!(operation_style.dash, Some(Some((10.0, 5.0))));
         assert_eq!(operation_style.cap, Some(jellyflow::StrokeCap::Round));
+
+        // A wire to a node + children operation node wears the orange accent.
+        let orange_style = edge_style(&store, &target(part, orange_operation), cx);
+        assert_eq!(orange_style.color, Some(operation_orange_colors().1.into()));
+        assert_eq!(orange_style.dash, Some(Some((10.0, 5.0))));
 
         let default_style = edge_style(&store, &target(operation, part), cx);
         assert_eq!(default_style, jellyflow_gpui_kit::EdgeStyle::new());
@@ -460,6 +481,7 @@ fn running_operation_shows_its_stage_on_the_node_card(cx: &mut gpui_kit::TestApp
                         "operation",
                         CanvasPoint::new(100.0, 100.0),
                         NodeData::Operation {
+                            include_children: false,
                             label: "Creation Dxf".to_owned(),
                             source_paths: vec![PathBuf::from("root.SLDASM")],
                         },
@@ -519,6 +541,7 @@ fn operation_node_visuals_cover_card_ports_hover_selection_and_shadow(
                 "operation",
                 CanvasPoint::new(100.0, 100.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
@@ -1490,10 +1513,17 @@ fn shader_demo_palettes_cover_files_and_operations() {
         (gpui_kit::rgb(0x58347E), gpui_kit::rgb(0xB07AFF))
     );
     let operation = NodeData::Operation {
+        include_children: false,
         label: "Test".to_owned(),
         source_paths: Vec::new(),
     };
     assert_eq!(operation.colors(), operation_colors());
+    let orange_operation = NodeData::Operation {
+        include_children: true,
+        label: "Test".to_owned(),
+        source_paths: Vec::new(),
+    };
+    assert_eq!(orange_operation.colors(), operation_orange_colors());
 }
 
 #[gpui_kit::test]
@@ -1564,6 +1594,7 @@ fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestApp
                 "Action",
                 CanvasPoint::new(800.0, 50.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation des DXF".to_owned(),
                     source_paths: Vec::new(),
                 },
@@ -1749,13 +1780,13 @@ fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestApp
                 && center.0 <= group_rect.origin.x + group_rect.size.width + 2.0
                 && center.1 >= group_rect.origin.y - 2.0
                 && center.1 <= group_rect.origin.y + group_rect.size.height + 2.0
-                && quad.background.as_solid() == Some(gpui_kit::rgb(0xB07AFF).into())
+                && quad.background.as_solid() == Some(gpui_kit::rgb(0xE67E22).into())
         });
         assert!(group_surface_painted, "translucent group surface missing");
         assert!(group_dot_painted, "group hierarchy dot missing");
         assert!(
             group_operation_dot_painted,
-            "group purple operation dot missing"
+            "group orange operation dot missing"
         );
     });
 }
@@ -1864,12 +1895,11 @@ fn grouping_multiple_nodes_creates_an_encompassing_frame_with_member_paths(
         assert_eq!(graph.nodes.get(&first).unwrap().container, Some(group.id));
         assert_eq!(graph.nodes.get(&second).unwrap().container, Some(group.id));
         assert!(group.pos.x < 100.0 && group.pos.y < 100.0);
-        // The frame carries the purple operations port like any node, so a
-        // grouped operation can be created from it.
-        assert!(graph
-            .ports
-            .values()
-            .any(|port| port.node == group.id && port.key == OPERATION_PORT_KEY));
+        // The frame carries the orange operations port (node + children),
+        // so a grouped operation can be created from it.
+        assert!(graph.ports.values().any(|port| {
+            port.node == group.id && port.key == OPERATION_ORANGE_PORT_KEY
+        }));
     });
 
     // One undo step removes the frame and releases the members.
@@ -2012,6 +2042,7 @@ fn reduced_node_heights_keep_content_inside_the_cards(cx: &mut gpui_kit::TestApp
                 "operation",
                 CanvasPoint::new(100.0, 500.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
                 },
@@ -2342,7 +2373,8 @@ fn search_nodes_matches_tole_label_with_and_without_accent() {
 #[test]
 fn file_nodes_carry_only_the_operations_ports() {
     let mut store = CanvasStore::new(Graph::new());
-    let input = store
+    // A part carries the purple node-only connector alone.
+    let part = store
         .add_node_with_ports(
             Node::new(
                 "solidworks_input",
@@ -2352,17 +2384,12 @@ fn file_nodes_carry_only_the_operations_ports() {
             file_node_ports(NodeId::new()),
         )
         .unwrap();
-    let input_ports: Vec<_> = store.graph().node_ports(input).collect();
-    assert_eq!(input_ports.len(), 2);
-    for key in [OPERATION_PORT_KEY, OPERATION_ORANGE_PORT_KEY] {
-        assert!(input_ports.iter().any(|port| {
-            port.key == key
-                && port.direction == PortDirection::Out
-                && port.side == Some(HandlePosition::Right)
-        }));
-    }
+    let part_ports: Vec<_> = store.graph().node_ports(part).collect();
+    assert_eq!(part_ports.len(), 1);
+    assert_eq!(part_ports[0].key, OPERATION_PORT_KEY);
 
-    // BOM components created from an assembly walk get the same two ports.
+    // An assembly carries both connectors: purple (node alone) and orange
+    // (node + children).
     let assembly_node = store
         .add_node_with_ports(
             Node::new(
@@ -2370,9 +2397,21 @@ fn file_nodes_carry_only_the_operations_ports() {
                 CanvasPoint::new(0.0, 0.0),
                 NodeData::input(PathBuf::from("root.SLDASM")),
             ),
-            file_node_ports(NodeId::new()),
+            assembly_node_ports(NodeId::new()),
         )
         .unwrap();
+    let assembly_ports: Vec<_> = store.graph().node_ports(assembly_node).collect();
+    assert_eq!(assembly_ports.len(), 2);
+    for key in [OPERATION_PORT_KEY, OPERATION_ORANGE_PORT_KEY] {
+        assert!(assembly_ports.iter().any(|port| {
+            port.key == key
+                && port.direction == PortDirection::Out
+                && port.side == Some(HandlePosition::Right)
+        }));
+    }
+
+    // BOM components created from an assembly walk follow their own kind:
+    // the Bolt part gets the purple connector only.
     let assembly = sw_file_direct_acces::Assembly {
         name: "Root".to_owned(),
         configuration: "Default".to_owned(),
@@ -2388,12 +2427,33 @@ fn file_nodes_carry_only_the_operations_ports() {
         .filter(|node| matches!(node.data, NodeData::BomComponent { .. }))
         .flat_map(|node| store.graph().node_ports(node.id))
         .collect();
-    assert_eq!(bom_ports.len(), 2);
-    assert!(bom_ports.iter().any(|port| port.key == OPERATION_PORT_KEY));
-    assert!(
-        bom_ports
-            .iter()
-            .any(|port| port.key == OPERATION_ORANGE_PORT_KEY)
+    assert_eq!(bom_ports.len(), 1);
+    assert_eq!(bom_ports[0].key, OPERATION_PORT_KEY);
+
+    // A group carries the orange node + children connector only, next to its
+    // hierarchy in/out ports.
+    let group = store
+        .add_node_with_ports(
+            Node::new(
+                "group",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::Group {
+                    label: "Groupe".to_owned(),
+                    source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                },
+            ),
+            workflow_ports(NodeId::new()),
+        )
+        .unwrap();
+    let mut group_keys: Vec<_> = store
+        .graph()
+        .node_ports(group)
+        .map(|port| port.key.as_str())
+        .collect();
+    group_keys.sort_unstable();
+    assert_eq!(
+        group_keys,
+        vec![INPUT_PORT_KEY, OPERATION_ORANGE_PORT_KEY, OUTPUT_PORT_KEY]
     );
 }
 
@@ -2410,7 +2470,7 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
                     name: "Débit1".to_owned(),
                     path: "débit1@Root".to_owned(),
                     file_path: Some(r"G:\SW\Débit1.SLDPRT".to_owned()),
-                    is_assembly: false,
+                    is_assembly: true,
                     suppressed: false,
                     hidden: false,
                     quantity: 1,
@@ -2419,7 +2479,7 @@ fn file_node_keeps_hierarchy_dots_without_in_out_ports(cx: &mut gpui_kit::TestAp
                 },
             )
             .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
-            file_node_ports(NodeId::new()),
+            assembly_node_ports(NodeId::new()),
         )
         .unwrap();
     let store = cx.new(|_| store);
@@ -2665,6 +2725,7 @@ fn operation_wire_anchors_and_stubs_follow_inset_ports(cx: &mut gpui_kit::TestAp
                 "operation",
                 CanvasPoint::new(450.0, 200.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
@@ -3018,6 +3079,7 @@ fn graph_json_round_trip_preserves_the_whole_graph() {
                 "operation",
                 CanvasPoint::new(900.0, 100.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "STEP".to_owned(),
                     source_paths: vec![PathBuf::from("assembly.sldasm")],
                 },
@@ -3267,10 +3329,12 @@ fn loading_a_saved_graph_replaces_the_canvas_content(cx: &mut gpui_kit::TestAppC
 }
 
 #[test]
-fn assembly_operations_include_flat_extraction() {
+fn operation_labels_round_trip_and_file_kind_operations() {
     let operations = SolidWorksFileKind::Assembly.operations();
     assert!(operations.contains(&OperationKind::DxfCreation));
-    assert!(operations.contains(&OperationKind::FlatListCreation));
+    // The flat parts list is not a per-file-kind operation: the wire-drop
+    // menu offers it on the orange connector only (it covers the whole graph).
+    assert!(!operations.contains(&OperationKind::FlatListCreation));
     // A plain part offers no DXF entry: no flat pattern can be generated.
     assert!(!SolidWorksFileKind::Part
         .operations()
@@ -3346,6 +3410,7 @@ fn sheet_metal_paths_under_finds_tole_components() {
                 "operation",
                 CanvasPoint::new(900.0, 100.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
                 },
@@ -3424,6 +3489,7 @@ fn sheet_metal_paths_under_finds_tole_components() {
                 "operation",
                 CanvasPoint::new(900.0, 300.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from("root.SLDASM")],
                 },
@@ -3460,6 +3526,7 @@ fn sheet_metal_paths_under_includes_a_sheet_metal_part_source() {
                 "operation",
                 CanvasPoint::new(500.0, 100.0),
                 NodeData::Operation {
+                    include_children: false,
                     label: "Creation Dxf".to_owned(),
                     source_paths: vec![PathBuf::from(r"G:\SW\tole.SLDPRT")],
                 },
@@ -3528,6 +3595,7 @@ fn process_button_shows_not_implemented_dialog_for_plans(cx: &mut gpui_kit::Test
                         "operation",
                         CanvasPoint::new(100.0, 100.0),
                         NodeData::Operation {
+                            include_children: false,
                             label: "Plans".to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
                         },

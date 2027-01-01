@@ -15,8 +15,13 @@ pub(crate) enum NodeData {
     Operation {
         label: String,
         /// Files the operation applies to: one path for a single-source
-        /// operation, every member path for a grouped operation.
+        /// operation, every member path for a grouped operation, the source
+        /// node's whole branch lineage for an orange (node + children) one.
         source_paths: Vec<PathBuf>,
+        /// True when the operation was created from the orange connector: it
+        /// covers the source node and all its children, and the node card
+        /// wears the orange palette instead of the purple one.
+        include_children: bool,
     },
     BomComponent {
         name: String,
@@ -46,6 +51,13 @@ pub(crate) enum NodeData {
 /// and the dedicated operation ports on source nodes.
 pub(crate) fn operation_colors() -> (Rgba, Rgba) {
     (rgb(0x58347E), rgb(0xB07AFF))
+}
+
+/// Orange palette of the operation nodes created from the orange connector
+/// (source node + all children): dark orange header, orange accent — the
+/// color of the orange connector dot itself.
+pub(crate) fn operation_orange_colors() -> (Rgba, Rgba) {
+    (rgb(0x7A3E12), rgb(0xE67E22))
 }
 
 pub(crate) type CustomProperties = std::collections::BTreeMap<String, Option<String>>;
@@ -93,14 +105,20 @@ impl NodeData {
                     SolidWorksFileKind::Part.colors()
                 }
             }
-            Self::Operation { .. } => operation_colors(),
+            Self::Operation { include_children, .. } => {
+                if *include_children {
+                    operation_orange_colors()
+                } else {
+                    operation_colors()
+                }
+            }
             Self::Group { .. } => (rgb(0x2C384C), rgb(0x6886B0)),
         }
     }
 
     /// Every file this node stands for: one path for single-file nodes, all
-    /// member paths for a group. A wire dropped from the purple operations
-    /// port offers the operations common to all of them.
+    /// member paths for a group. A wire dropped from an operations port
+    /// offers the operations common to all of them.
     pub(crate) fn source_paths(&self) -> Vec<&Path> {
         match self {
             Self::SolidWorksInput { path, .. } => vec![path.as_path()],
@@ -316,12 +334,10 @@ impl SolidWorksFileKind {
             // wire-drop menu, which knows the node's sheet-metal flag.
             Self::Part => &[OperationKind::Step, OperationKind::Plans],
             Self::Drawing => &[OperationKind::Pdf, OperationKind::Dxf, OperationKind::Print],
-            Self::Assembly => &[
-                OperationKind::Step,
-                OperationKind::Plans,
-                OperationKind::DxfCreation,
-                OperationKind::FlatListCreation,
-            ],
+            // The flat parts list is not a per-file-kind operation: it is
+            // built from the whole graph, so the wire-drop menu offers it on
+            // the orange connector (source node + children) only.
+            Self::Assembly => &[OperationKind::Step, OperationKind::Plans, OperationKind::DxfCreation],
         }
     }
 }

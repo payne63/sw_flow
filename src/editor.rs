@@ -9,10 +9,10 @@ use crate::renderer::{
     canvas_appearance, create_node_renderer_with_derived_branches, edge_style,
 };
 use crate::workflow::{
-    branch_lineage, ensure_orange_operation_ports, file_node_ports, is_operation_port_key,
-    operation_node_ports, sheet_metal_paths_under, workflow_ports, BOM_HORIZONTAL_GAP,
-    BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
-    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    assembly_node_ports, branch_lineage, file_node_ports, is_operation_port_key,
+    migrate_operation_ports, operation_node_ports, sheet_metal_paths_under, workflow_ports,
+    BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT,
+    OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -27,7 +27,7 @@ use jellyflow::*;
 use jellyflow_gpui_kit::*;
 use rfd::AsyncFileDialog;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -44,12 +44,45 @@ struct CreateOperationNode {
     /// Operations port the wire was dragged from (purple or orange): the
     /// created wire anchors at this exact port, not at a looked-up one.
     source_port: PortId,
+    /// True when the drag came from the orange connector: the operation
+    /// covers the source node and all its children, and the created node
+    /// wears the orange palette.
+    include_children: bool,
     position: CanvasPoint,
     operation: OperationKind,
     /// Menu label of the operation, which varies with the source (a lone tôle
     /// exports one DXF, an assembly one per component). Stored on the created
     /// node so the card shows the same name as the menu.
     label: &'static str,
+}
+
+/// Files an operation created from `source` applies to: the source node's own
+/// paths, plus every branch descendant's paths when the drag came from the
+/// orange connector (source node + all children). Duplicate files are kept
+/// once, case-insensitively.
+fn operation_source_paths(
+    graph: &Graph<NodeData, (), ()>,
+    source: NodeId,
+    include_children: bool,
+) -> Vec<PathBuf> {
+    let nodes: Vec<NodeId> = if include_children {
+        branch_lineage(graph, source)
+    } else {
+        vec![source]
+    };
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for id in nodes {
+        let Some(node) = graph.nodes.get(&id) else {
+            continue;
+        };
+        for path in node.data.source_paths() {
+            if seen.insert(path.to_string_lossy().to_lowercase()) {
+                paths.push(path.to_path_buf());
+            }
+        }
+    }
+    paths
 }
 
 #[derive(Action, Clone, PartialEq)]
@@ -621,17 +654,20 @@ impl SwFlowEditor {
             return;
         };
 
-        let source_data = self
-            .entity_graph_store
-            .read(cx)
-            .graph()
-            .nodes
-            .get(&drop.from.node)
-            .map(|node| node.data.clone());
-        let Some(source_data) = source_data else {
-            return;
+        // The orange connector covers the source node and all its children;
+        // the purple one covers the source node alone.
+        let (source_paths, include_children) = {
+            let store = self.entity_graph_store.read(cx);
+            let graph = store.graph();
+            let include_children = graph
+                .ports
+                .get(&from_port)
+                .is_some_and(|port| port.key == OPERATION_ORANGE_PORT_KEY);
+            (
+                operation_source_paths(graph, drop.from.node, include_children),
+                include_children,
+            )
         };
-        let source_paths = source_data.source_paths();
         if source_paths.is_empty() {
             return;
         }
@@ -640,7 +676,7 @@ impl SwFlowEditor {
         // a single DXF for a sheet-metal part (tôle), one per component for an
         // assembly. A grouped source keeps the operations common to every
         // member file and exports several files, hence the plural DXF label.
-        let entries: Vec<(OperationKind, &'static str)> = {
+        let mut entries: Vec<(OperationKind, &'static str)> = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             // Sheet-metal flag of the graph node carrying each source path.
@@ -699,6 +735,19 @@ impl SwFlowEditor {
             }
             entries
         };
+        // The flat parts list is built from the whole graph: it belongs to
+        // the orange connector (source node + children), never to the purple
+        // node-only one.
+        if include_children
+            && !entries
+                .iter()
+                .any(|(kind, _)| *kind == OperationKind::FlatListCreation)
+        {
+            entries.push((
+                OperationKind::FlatListCreation,
+                OperationKind::FlatListCreation.label(),
+            ));
+        }
         if entries.is_empty() {
             return;
         }
@@ -710,6 +759,7 @@ impl SwFlowEditor {
                 Box::new(CreateOperationNode {
                     source: drop.from.node,
                     source_port: from_port,
+                    include_children,
                     position: drop.canvas_pos,
                     operation,
                     label,
@@ -727,20 +777,10 @@ impl SwFlowEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let source_paths: Vec<PathBuf> = self
-            .entity_graph_store
-            .read(cx)
-            .graph()
-            .nodes
-            .get(&action.source)
-            .map(|node| {
-                node.data
-                    .source_paths()
-                    .into_iter()
-                    .map(Path::to_path_buf)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let source_paths = {
+            let store = self.entity_graph_store.read(cx);
+            operation_source_paths(store.graph(), action.source, action.include_children)
+        };
         if source_paths.is_empty() {
             return;
         }
@@ -754,6 +794,7 @@ impl SwFlowEditor {
                     NodeData::Operation {
                         label: label.clone(),
                         source_paths,
+                        include_children: action.include_children,
                     },
                 )
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
@@ -1010,9 +1051,9 @@ impl SwFlowEditor {
     ) {
         let view = saved.view().cloned();
         let mut graph = saved.into_graph();
-        // Save files written before the orange connector existed carry no
-        // orange port; add it so loaded nodes show both operations dots.
-        ensure_orange_operation_ports(&mut graph);
+        // Save files written under older port rules carry stale connectors;
+        // bring them in line with the current per-node-type rules.
+        migrate_operation_ports(&mut graph);
         let result = self.entity_graph_store.update(cx, |store, cx| {
             let result = store.replace_graph(graph);
             cx.notify();
@@ -1054,7 +1095,12 @@ impl SwFlowEditor {
             .nodes
             .get(&node)
             .map(|node| node.data.clone());
-        let Some(NodeData::Operation { label, source_paths }) = data else {
+        let Some(NodeData::Operation {
+            label,
+            source_paths,
+            ..
+        }) = data
+        else {
             return;
         };
         match OperationKind::from_label(&label) {
@@ -1413,19 +1459,26 @@ impl SwFlowEditor {
         position: Option<CanvasPoint>,
         cx: &mut Context<Self>,
     ) {
-        if SolidWorksFileKind::from_path(&path).is_none() {
+        let Some(file_kind) = SolidWorksFileKind::from_path(&path) else {
             return;
-        }
+        };
 
         let position = position.unwrap_or(CanvasPoint { x: 50.0, y: 50.0 });
         let Some(node_id) = self.entity_graph_store.update(cx, |store, cx| {
+            // Assemblies carry both operations connectors, parts and
+            // drawings the purple one only.
+            let ports = if matches!(file_kind, SolidWorksFileKind::Assembly) {
+                assembly_node_ports(NodeId::new()).to_vec()
+            } else {
+                file_node_ports(NodeId::new()).to_vec()
+            };
             let node_id = match store.add_node_with_ports(
                 Node::new("solidworks_input", position, NodeData::input(path.clone()))
                     .with_fixed_size(CanvasSize::new(
                         SOLIDWORKS_NODE_WIDTH,
                         SOLIDWORKS_NODE_HEIGHT,
                     )),
-                file_node_ports(NodeId::new()),
+                ports,
             ) {
                 Ok(node_id) => node_id,
                 Err(error) => {
