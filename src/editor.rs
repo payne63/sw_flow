@@ -175,10 +175,12 @@ pub(crate) struct SwFlowEditor {
     /// branch subtree (children, grandchildren…). Mirrored into the canvas
     /// profile's `gestures.carry_branch_subtree`.
     pub(crate) move_children_with_parent: bool,
-    /// Selection bar item currently hovered, if any: its tooltip is rendered
-    /// while hovered. GPUI has no built-in tooltip, and toggling `display`
-    /// from a hover style would paint the tooltip before its prepaint.
-    hovered_selection_item: Option<String>,
+    /// Label of the selection bar button currently hovered, if any: the
+    /// editor renders its tooltip near the cursor. The tooltip cannot live
+    /// inside the canvas selection overlay — jellyflow wraps that overlay in
+    /// an `overflow_hidden` container sized to the bar, which clips anything
+    /// outside the bar bounds.
+    pub(crate) hovered_selection_label: Option<String>,
     /// Current stage message of each running operation node, shown on the
     /// node's card while its Process action runs on a worker thread.
     operation_stages: HashMap<NodeId, String>,
@@ -455,7 +457,7 @@ impl SwFlowEditor {
             search_input,
             search_hits: 0,
             move_children_with_parent: false,
-            hovered_selection_item: None,
+            hovered_selection_label: None,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
@@ -1753,10 +1755,6 @@ fn selection_bar(
     let border = hsla(0.62, 0.22, 0.33, 1.0);
     let text = hsla(0.61, 0.16, 0.93, 1.0);
     let hover = hsla(0.62, 0.24, 0.25, 1.0);
-    // Selection bar item whose tooltip is shown, if the mouse hovers one.
-    let hovered_item = host
-        .upgrade()
-        .and_then(|editor| editor.read(cx).hovered_selection_item.clone());
     div()
         .flex()
         .items_center()
@@ -1772,7 +1770,6 @@ fn selection_bar(
             let hover_host = host.clone();
             let nodes = nodes.clone();
             let properties = properties.clone();
-            let show_tooltip = hovered_item.as_deref() == Some(id);
             let button = div()
                 .id(format!("selection-bar-{id}"))
                 .test_support()
@@ -1792,36 +1789,14 @@ fn selection_bar(
                 .on_hover(move |hovered, _, cx| {
                     let _ = hover_host.update(cx, |this, cx| {
                         if *hovered {
-                            this.hovered_selection_item = Some(id.to_owned());
-                        } else if this.hovered_selection_item.as_deref() == Some(id) {
-                            this.hovered_selection_item = None;
+                            this.hovered_selection_label = Some(aria.to_owned());
+                        } else if this.hovered_selection_label.as_deref() == Some(aria) {
+                            this.hovered_selection_label = None;
                         }
                         cx.notify();
                     });
                 })
-                .child(icon)
-                // Tooltip: only rendered while the button is hovered, so it
-                // is prepainted in the same frame it paints.
-                .children(show_tooltip.then(|| {
-                    div()
-                        .absolute()
-                        .top(px(26.0))
-                        .left(px(0.0))
-                        .flex()
-                        .items_center()
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(surface)
-                        .shadow_md()
-                        .text_size(px(11.0))
-                        .font_medium()
-                        .text_color(text)
-                        .whitespace_nowrap()
-                        .child(aria)
-                }));
+                .child(icon);
             if enabled {
                 button.on_click(move |_, window, cx| {
                     let _ = host.update(cx, |this, cx| match action {
@@ -1920,7 +1895,7 @@ fn strip_button(id: &'static str, label: &'static str) -> Stateful<Div> {
 }
 
 impl Render for SwFlowEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_undo, can_redo) = {
             let store = self.entity_graph_store.read(cx);
             (store.can_undo(), store.can_redo())
@@ -2120,5 +2095,31 @@ impl Render for SwFlowEditor {
                     .w_full()
                     .child(self.canvas.clone()),
             )
+            // Tooltip of the hovered selection bar button, rendered here
+            // rather than inside the canvas overlay: jellyflow clips that
+            // overlay to the bar bounds (overflow_hidden), which hides any
+            // tooltip outside the bar. This one follows the cursor and
+            // paints above the canvas.
+            .children(self.hovered_selection_label.as_ref().map(|label| {
+                let mouse = window.mouse_position();
+                div()
+                    .absolute()
+                    .left(mouse.x + px(16.0))
+                    .top(mouse.y + px(20.0))
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(hsla(0.62, 0.22, 0.33, 1.0))
+                    .bg(hsla(0.62, 0.22, 0.16, 1.0))
+                    .shadow_md()
+                    .text_size(px(12.0))
+                    .font_medium()
+                    .text_color(hsla(0.61, 0.16, 0.93, 1.0))
+                    .whitespace_nowrap()
+                    .child(label.clone())
+            }))
     }
 }

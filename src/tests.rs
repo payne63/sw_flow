@@ -4151,3 +4151,128 @@ fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppC
         );
     });
 }
+
+/// Hovering a selection bar button records its label in the editor state and
+/// paints the tooltip (extra quads); moving away clears both.
+#[gpui_kit::test]
+fn selection_bar_hover_shows_the_tooltip(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    // One assembly node with one child, selected so the bar floats above it.
+    let node = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let assembly_node = store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("assembly.sldasm")),
+                ))
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                assembly_node,
+                sw_file_direct_acces::Assembly {
+                    name: "Root".to_owned(),
+                    configuration: "Default".to_owned(),
+                    configurations: vec!["Default".to_owned()],
+                    properties: CustomProperties::new(),
+                    components: vec![component("Bolt", "bolt@Root", false, vec![])],
+                },
+                CanvasPoint::new(400.0, 100.0),
+            )
+            .unwrap();
+        });
+        assembly_node
+    });
+    ui.refresh().unwrap();
+    let position = ui.read(|cx| {
+        editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(node, cx)
+            .unwrap()
+            .center()
+    });
+    ui.simulate_mouse_down(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        position,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+
+    // Locate the delete button through its accessibility snapshot.
+    let delete_position = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some("Supprimer"))
+                .expect("bar button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+
+    // Painted quad count at rest: the bar background, no tooltip.
+    fn quad_count(ui: &mut gpui_kit::VisualTestContext) -> usize {
+        ui.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.rendered_scene().quads.len()
+        })
+    }
+    let resting = quad_count(&mut ui);
+
+    // Headless hover, dispatched through GPUI's normal event path.
+    ui.simulate_mouse_move(delete_position, None, gpui_kit::Modifiers::default());
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert_eq!(
+            editor.read(cx).hovered_selection_label.as_deref(),
+            Some("Supprimer"),
+            "hovering the delete button did not record the hovered item"
+        );
+    });
+    // The tooltip paints while hovered: more quads than at rest (tooltip
+    // background plus the button hover background).
+    assert!(
+        quad_count(&mut ui) > resting,
+        "no tooltip painted while hovering the delete button"
+    );
+
+    // Moving the mouse away clears the hovered item and the tooltip.
+    ui.simulate_mouse_move(
+        gpui_kit::Point::new(gpui_kit::px(10.0), gpui_kit::px(600.0)),
+        None,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert_eq!(editor.read(cx).hovered_selection_label, None);
+    });
+    assert_eq!(
+        quad_count(&mut ui),
+        resting,
+        "tooltip still painted after the mouse left"
+    );
+}
