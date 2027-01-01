@@ -139,3 +139,22 @@ pub(crate) fn run_step_creation(
         failures,
     })
 }
+
+/// Open a file in SolidWorks and bring its window to the foreground.
+///
+/// Must be called on a dedicated worker thread: the COM sequence (apartment,
+/// connection, open) happens here, on this thread. Unlike the export
+/// operations, SolidWorks is deliberately left running with the document
+/// open — that is the point of the action — so no shutdown happens here.
+pub(crate) fn run_open_file(file_path: &str) -> Result<(), String> {
+    let apartment = solidworks_automation::ComApartment::initialize()
+        .map_err(|error| format!("Initialisation COM impossible : {error:?}"))?;
+    let app = solidworks_automation::SolidWorksApp::connect()
+        .map_err(|error| format!("Connexion à SolidWorks impossible : {error:?}"))?;
+    let result = app
+        .open_file_and_activate(file_path)
+        .map_err(|error| format!("{error:?}"));
+    drop(app);
+    drop(apartment);
+    result
+}

@@ -3372,6 +3372,12 @@ fn operation_labels_round_trip_and_file_kind_operations() {
     for label in ["Creation des DXF", "Creation DXF unique", "Creation Dxf"] {
         assert_eq!(OperationKind::from_label(label), Some(OperationKind::DxfCreation));
     }
+    // The Plans entry was renamed: both the new and the former label map
+    // back to the same kind.
+    assert_eq!(OperationKind::Plans.label(), "Recherche des plans");
+    for label in ["Recherche des plans", "Plans"] {
+        assert_eq!(OperationKind::from_label(label), Some(OperationKind::Plans));
+    }
     // Every kind round-trips through its label, which is how operation
     // nodes recover their kind when Process is clicked.
     for kind in [
@@ -4133,6 +4139,220 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
             ),
             "no orange connector dot on a plain operation node"
         );
+    });
+}
+
+/// The selection bar's open action targets file nodes with a real document
+/// path only: parts, assemblies, drawings, attached plans, and BOM
+/// components whose document path was resolved.
+#[test]
+fn openable_file_path_covers_file_nodes_only() {
+    assert_eq!(
+        NodeData::input(PathBuf::from("piece.SLDPRT")).openable_file_path(),
+        Some(Path::new("piece.SLDPRT"))
+    );
+    assert_eq!(
+        NodeData::input(PathBuf::from("assemblage.SLDASM")).openable_file_path(),
+        Some(Path::new("assemblage.SLDASM"))
+    );
+    assert_eq!(
+        NodeData::input(PathBuf::from("plan.SLDDRW")).openable_file_path(),
+        Some(Path::new("plan.SLDDRW"))
+    );
+    assert_eq!(
+        NodeData::Plan {
+            path: PathBuf::from("piece.SLDDRW"),
+        }
+        .openable_file_path(),
+        Some(Path::new("piece.SLDDRW"))
+    );
+    // A BOM component opens only when its document path was resolved.
+    assert_eq!(
+        part_node("P", "Part", 1).openable_file_path(),
+        Some(Path::new(r"G:\SW\P.SLDPRT"))
+    );
+    let unresolved = NodeData::BomComponent {
+        name: "P".to_owned(),
+        path: "P@Root".to_owned(),
+        file_path: None,
+        is_assembly: false,
+        suppressed: false,
+        hidden: false,
+        quantity: 1,
+        properties: CustomProperties::new(),
+        sheet_metal: Default::default(),
+    };
+    assert_eq!(unresolved.openable_file_path(), None);
+    // Operation and group nodes stand for no document.
+    let operation = NodeData::Operation {
+        label: OperationKind::Plans.label().to_owned(),
+        source_paths: vec![PathBuf::from("piece.SLDPRT")],
+        include_children: false,
+    };
+    assert_eq!(operation.openable_file_path(), None);
+    let group = NodeData::Group {
+        label: group_title(2),
+        source_paths: vec![PathBuf::from("a.SLDPRT")],
+    };
+    assert_eq!(group.openable_file_path(), None);
+}
+
+/// The selection bar offers "Ouvrir" on file nodes: the button paints with
+/// its tooltip, and stays inert on nodes without a document path — clicking
+/// it on an operation node must do nothing and never reach SolidWorks.
+#[gpui_kit::test]
+fn selection_bar_offers_open_for_file_nodes(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let (part, operation) = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let part = store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("piece.SLDPRT")),
+                ))
+                .unwrap()
+        });
+        let operation = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(600.0, 400.0),
+                        NodeData::Operation {
+                            include_children: false,
+                            label: OperationKind::Step.label().to_owned(),
+                            source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        (part, operation)
+    });
+    ui.refresh().unwrap();
+
+    fn click(
+        ui: &mut gpui_kit::VisualTestContext,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        ui.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        ui.refresh().unwrap();
+    }
+    fn item_position(
+        ui: &mut gpui_kit::VisualTestContext,
+        window: gpui_kit::AnyWindowHandle,
+        label: &str,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        ui.update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some(label))
+                .expect("bar button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap()
+    }
+
+    // Select the part node: the bar floats above it with the open button.
+    let part_position = ui.read(|cx| {
+        editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(part, cx)
+            .unwrap()
+            .center()
+    });
+    click(&mut ui, part_position);
+    let open_position = item_position(&mut ui, window_handle, "Ouvrir");
+
+    // Hovering the open button records its tooltip label; leaving clears it.
+    ui.simulate_mouse_move(open_position, None, gpui_kit::Modifiers::default());
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert_eq!(
+            editor.read(cx).hovered_selection_label.as_deref(),
+            Some("Ouvrir"),
+            "hovering the open button did not record the hovered item"
+        );
+    });
+    ui.simulate_mouse_move(
+        gpui_kit::Point::new(gpui_kit::px(10.0), gpui_kit::px(600.0)),
+        None,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert_eq!(editor.read(cx).hovered_selection_label, None);
+    });
+
+    // Select the operation node through its title band (away from the
+    // Process button): the open button is still painted but disabled, and
+    // clicking it must do nothing — no dialog, graph untouched.
+    let operation_position = ui.read(|cx| {
+        let bounds = editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(operation, cx)
+            .unwrap();
+        gpui_kit::Point::new(
+            bounds.origin.x + gpui_kit::px(30.0),
+            bounds.origin.y + gpui_kit::px(15.0),
+        )
+    });
+    click(&mut ui, operation_position);
+    let open_position = item_position(&mut ui, window_handle, "Ouvrir");
+    click(&mut ui, open_position);
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(
+        !dialog_open,
+        "clicking the disabled open button opened a dialog"
+    );
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        assert!(store.graph().nodes.contains_key(&operation));
+        assert!(store.graph().nodes.contains_key(&part));
     });
 }
 

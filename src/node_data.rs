@@ -160,6 +160,22 @@ impl NodeData {
         }
     }
 
+    /// File path this node can open in SolidWorks: file nodes (parts,
+    /// assemblies, drawings, attached plans) with a real document path. BOM
+    /// components without a resolved document path, operation and group
+    /// nodes have none — the selection bar's open action stays disabled
+    /// there.
+    pub(crate) fn openable_file_path(&self) -> Option<&Path> {
+        match self {
+            Self::SolidWorksInput { path, .. } | Self::Plan { path } => Some(path.as_path()),
+            Self::BomComponent {
+                file_path: Some(path),
+                ..
+            } => Some(Path::new(path)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn set_properties(&mut self, properties: CustomProperties) {
         match self {
             Self::SolidWorksInput {
@@ -286,7 +302,7 @@ impl OperationKind {
         match self {
             Self::Step => "Creation STEP",
             Self::Dxf => "DXF",
-            Self::Plans => "Plans",
+            Self::Plans => "Recherche des plans",
             Self::Pdf => "PDF",
             Self::Print => "Impression Plans",
             Self::DxfCreation => "Creation des DXF",
@@ -296,14 +312,18 @@ impl OperationKind {
 
     /// Every label that maps back to this kind when Process is clicked. The
     /// DXF menu label varies with the source (a lone tôle exports one DXF, an
-    /// assembly one per component), and older saved graphs may carry the
-    /// previous "Creation Dxf" label.
+    /// assembly one per component), and older saved graphs may carry previous
+    /// labels ("Creation Dxf", the former "Plans").
     fn matches_label(self, label: &str) -> bool {
         match self {
             Self::DxfCreation => matches!(
                 label,
                 "Creation des DXF" | "Creation DXF unique" | "Creation Dxf"
             ),
+            // Renamed menu entry: graphs saved under the former "Plans"
+            // label must still recover their kind (Process dispatch, orange
+            // connector and green junction dot identification).
+            Self::Plans => matches!(label, "Recherche des plans" | "Plans"),
             _ => self.label() == label,
         }
     }

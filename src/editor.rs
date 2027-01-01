@@ -2,7 +2,8 @@ use crate::bom::add_bom_nodes;
 use crate::flatlist::{collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
-    DxfCreationOutcome, StepCreationOutcome, find_plan_files, run_dxf_creation, run_step_creation,
+    DxfCreationOutcome, StepCreationOutcome, find_plan_files, run_dxf_creation, run_open_file,
+    run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{
@@ -166,6 +167,7 @@ struct LoadGraph;
 #[derive(Clone, Copy)]
 enum SelectionBarAction {
     Properties,
+    Open,
     ToggleFold,
     Group,
     Delete,
@@ -516,6 +518,44 @@ impl SwFlowEditor {
                 )
         });
         cx.notify();
+    }
+
+    /// Selection bar "Ouvrir": open the node's file in SolidWorks and bring
+    /// its window to the foreground. The COM call runs on a worker thread
+    /// and SolidWorks is left running with the document open; a failure
+    /// opens a dialog. Nodes without a document path do nothing (the button
+    /// is disabled there anyway).
+    fn open_file_in_solidworks(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = {
+            let store = self.entity_graph_store.read(cx);
+            store
+                .graph()
+                .nodes
+                .get(&node)
+                .and_then(|node| node.data.openable_file_path().map(Path::to_path_buf))
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let file_path = path.to_string_lossy().into_owned();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { run_open_file(&file_path) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    if let Err(error) = result {
+                        show_message_dialog(window, cx, "Ouverture impossible", vec![error]);
+                    }
+                });
+            })
+            .detach();
     }
 
     fn delete_nodes(
@@ -1599,7 +1639,7 @@ impl SwFlowEditor {
             show_message_dialog(
                 window,
                 cx,
-                "Plans",
+                "Recherche des plans",
                 vec![
                     "Aucun plan (.slddrw) portant le même nom qu'un fichier source de cette opération."
                         .to_owned(),
@@ -1630,7 +1670,7 @@ impl SwFlowEditor {
             show_message_dialog(
                 window,
                 cx,
-                "Plans",
+                "Recherche des plans",
                 vec!["Les plans trouvés sont déjà rattachés à cette opération.".to_owned()],
             );
             return;
@@ -1645,7 +1685,7 @@ impl SwFlowEditor {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned())
         }));
-        show_message_dialog(window, cx, "Plans", lines);
+        show_message_dialog(window, cx, "Recherche des plans", lines);
     }
 
     /// Attach found plan files as branch children of the operation node: a
@@ -1932,15 +1972,31 @@ fn selection_bar(
     // without emoji presentation so they render monochrome (the information
     // source U+2139 and the heavy cross U+2716 still rendered as colored
     // emoji despite the text variation selector); the play triangle U+25B6
-    // keeps the text variation selector (U+FE0E) for the same reason.
+    // keeps the text variation selector (U+FE0E) for the same reason. The
+    // open icon U+2934 (arrow curving up and right) has no emoji
+    // presentation either.
     // Accessibility names stay unchanged for tests and screen readers.
-    let items: [(&str, &str, &str, bool, SelectionBarAction); 4] = [
+    // The open action targets a single file node (part, assembly, drawing,
+    // attached plan) with a real document path.
+    let openable = single
+        && graph
+            .nodes
+            .get(&nodes[0])
+            .is_some_and(|node| node.data.openable_file_path().is_some());
+    let items: [(&str, &str, &str, bool, SelectionBarAction); 5] = [
         (
             "properties",
             "\u{2630}",
             "Propriétés",
             properties.is_some(),
             SelectionBarAction::Properties,
+        ),
+        (
+            "open",
+            "\u{2934}",
+            "Ouvrir",
+            openable,
+            SelectionBarAction::Open,
         ),
         (
             "fold",
@@ -2020,6 +2076,11 @@ fn selection_bar(
                         SelectionBarAction::Properties => {
                             if let Some((properties, sheet_metal)) = properties.clone() {
                                 this.show_node_properties(properties, sheet_metal, window, cx);
+                            }
+                        }
+                        SelectionBarAction::Open => {
+                            if let [node] = nodes.as_slice() {
+                                this.open_file_in_solidworks(*node, window, cx);
                             }
                         }
                         SelectionBarAction::ToggleFold => {
