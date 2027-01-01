@@ -1,5 +1,8 @@
 use crate::bom::{add_bom_layout, add_bom_nodes, plan_bom_layout};
-use crate::flatlist::{collect_flat_part_rows_from, write_flat_parts_excel};
+use crate::flatlist::{
+    MissingPlanRow, collect_flat_part_rows_from, collect_missing_plan_candidates_from,
+    missing_plan_rows, write_flat_parts_excel, write_missing_plans_excel,
+};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
     DxfCreationOutcome, StepCreationOutcome, find_plan_files, run_dxf_creation, run_open_file,
@@ -12,7 +15,8 @@ use crate::renderer::{
 use crate::workflow::{
     assembly_node_ports, branch_lineage, collision_obstacles, downward_shift_to_clear,
     file_node_ports, free_import_position, is_operation_port_key, migrate_operation_ports,
-    node_collision_rect, operation_node_height, operation_ports_for_kind, operation_scope,
+    node_collision_rect, operation_document_scope, operation_node_height, operation_ports_for_kind,
+    operation_scope,
     sheet_metal_paths_under, sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP,
     BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
@@ -1007,7 +1011,14 @@ impl SwFlowEditor {
         // orange connector covers its children only (see
         // operation_source_paths), so the orange-only menu extras — built for
         // file sources — do not apply there.
-        let (source_paths, include_children, source_is_assembly, source_is_operation, source_is_plan) = {
+        let (
+            source_paths,
+            include_children,
+            source_is_assembly,
+            source_is_operation,
+            source_is_plan,
+            source_is_plans_operation,
+        ) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             let include_children = graph
@@ -1026,15 +1037,22 @@ impl SwFlowEditor {
                 .nodes
                 .get(&drop.from.node)
                 .is_some_and(|node| matches!(node.data, NodeData::Plan { .. }));
+            let source_is_plans_operation = graph.nodes.get(&drop.from.node).is_some_and(|node| {
+                matches!(&node.data, NodeData::Operation { label, .. } if OperationKind::from_label(label) == Some(OperationKind::Plans))
+            });
             (
                 operation_source_paths(graph, drop.from.node, include_children),
                 include_children,
                 source_is_assembly,
                 source_is_operation,
                 source_is_plan,
+                source_is_plans_operation,
             )
         };
-        if source_paths.is_empty() {
+        // A Plans operation node keeps its menu even before any plan was
+        // attached (its children paths are empty then): the missing-plans
+        // list matters exactly in that state.
+        if source_paths.is_empty() && !source_is_plans_operation {
             return;
         }
         // Menu entries are (kind, label) pairs: the DXF entry depends on the
@@ -1111,6 +1129,14 @@ impl SwFlowEditor {
         if include_children && !source_is_operation {
             orange_connector_entries(&mut entries, source_is_assembly);
         }
+        // The Plans node's orange connector always offers the missing-plans
+        // list, alongside the grouped operations on its plan children.
+        if source_is_plans_operation {
+            entries.push((
+                OperationKind::MissingPlans,
+                OperationKind::MissingPlans.label(),
+            ));
+        }
         if entries.is_empty() {
             return;
         }
@@ -1144,7 +1170,10 @@ impl SwFlowEditor {
             let store = self.entity_graph_store.read(cx);
             operation_source_paths(store.graph(), action.source, action.include_children)
         };
-        if source_paths.is_empty() {
+        // The missing-plans list is offered on a Plans node even before any
+        // plan was attached: its source paths (the plan children) are empty
+        // then, and the operation resolves its scope live from the wire.
+        if source_paths.is_empty() && action.operation != OperationKind::MissingPlans {
             return;
         }
 
@@ -1505,6 +1534,9 @@ impl SwFlowEditor {
             Some(OperationKind::Plans) => {
                 self.process_plans(node, &source_paths, window, cx);
             }
+            Some(OperationKind::MissingPlans) => {
+                self.process_missing_plans(node, window, cx);
+            }
             _ => show_message_dialog(
                 window,
                 cx,
@@ -1837,6 +1869,121 @@ impl SwFlowEditor {
             Err(error) => {
                 eprintln!("Extraction à plat impossible : {error}");
                 show_message_dialog(window, cx, "Extraction à plat impossible", vec![error]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launch the missing-plans list of a Plans operation: collect the parts
+    /// and assemblies of the searched source scope, keep the ones whose file
+    /// has no drawing (.slddrw) sharing its name on disk, ask where to save
+    /// the Excel workbook, then write it on a worker thread and report the
+    /// outcome. The on-disk check runs off the UI thread: one directory
+    /// listing per candidate file.
+    fn process_missing_plans(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let candidates = {
+            let store = self.entity_graph_store.read(cx);
+            let graph = store.graph();
+            collect_missing_plan_candidates_from(
+                operation_document_scope(graph, node)
+                    .iter()
+                    .filter_map(|id| graph.nodes.get(id)),
+            )
+        };
+        if candidates.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Liste des plans manquant",
+                vec!["Aucune pièce ou assemblage dans la source de cette opération.".to_owned()],
+            );
+            return;
+        }
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let rows = cx
+                    .background_executor()
+                    .spawn(async move {
+                        missing_plan_rows(candidates, |path| !find_plan_files(path).is_empty())
+                    })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.prompt_missing_plans_save(rows, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Ask where to save the missing-plans workbook once the on-disk plan
+    /// check has finished, then write it on a worker thread and report the
+    /// outcome.
+    fn prompt_missing_plans_save(
+        &mut self,
+        rows: Vec<MissingPlanRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rows.is_empty() {
+            show_message_dialog(
+                window,
+                cx,
+                "Liste des plans manquant",
+                vec!["Tous les fichiers de la source ont un plan.".to_owned()],
+            );
+            return;
+        }
+        let row_count = rows.len();
+        let directory = std::env::current_dir().unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some("plans_manquants.xlsx"));
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(path))) = receiver.await else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { write_missing_plans_excel(&rows, &path).map(|_| path) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.on_missing_plans_finished(result, row_count, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished missing-plans list: the written file and row count,
+    /// or the error message.
+    fn on_missing_plans_finished(
+        &mut self,
+        result: Result<PathBuf, String>,
+        row_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(path) => show_message_dialog(
+                window,
+                cx,
+                "Liste des plans manquant terminée",
+                vec![format!(
+                    "{row_count} fichier(s) sans plan écrit(s) dans « {} ».",
+                    path.display()
+                )],
+            ),
+            Err(error) => {
+                eprintln!("Liste des plans manquant impossible : {error}");
+                show_message_dialog(
+                    window,
+                    cx,
+                    "Liste des plans manquant impossible",
+                    vec![error],
+                );
             }
         }
         cx.notify();

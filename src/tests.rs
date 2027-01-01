@@ -3,7 +3,10 @@ use crate::editor::{
     SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, drop_plan_dxf_entry, format_measure,
     operation_source_paths, orange_connector_entries, search_nodes, show_message_dialog,
 };
-use crate::flatlist::{FlatPartRow, collect_flat_part_rows_from, write_flat_parts_excel};
+use crate::flatlist::{
+    FlatPartRow, MissingPlanRow, collect_flat_part_rows_from, collect_missing_plan_candidates_from,
+    missing_plan_rows, write_flat_parts_excel, write_missing_plans_excel,
+};
 use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors, plan_colors,
@@ -19,7 +22,7 @@ use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
     free_import_position, migrate_operation_ports, operation_node_height, operation_node_ports,
     operation_ports_for_kind,
-    operation_scope, sheet_metal_paths_under, sync_group_memberships,
+    operation_document_scope, operation_scope, sheet_metal_paths_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
@@ -3437,6 +3440,10 @@ fn operation_labels_round_trip_and_file_kind_operations() {
         .contains(&OperationKind::DxfCreation));
     assert_eq!(OperationKind::DxfCreation.label(), "Creation des DXF");
     assert_eq!(OperationKind::FlatListCreation.label(), "Creation Liste à plat");
+    assert_eq!(
+        OperationKind::MissingPlans.label(),
+        "Liste des plans manquant"
+    );
     // The DXF label varies with the source; every form maps back to the same
     // kind, including the label of older saved graphs.
     for label in ["Creation des DXF", "Creation DXF unique", "Creation Dxf"] {
@@ -3458,6 +3465,7 @@ fn operation_labels_round_trip_and_file_kind_operations() {
         OperationKind::Print,
         OperationKind::DxfCreation,
         OperationKind::FlatListCreation,
+        OperationKind::MissingPlans,
     ] {
         assert_eq!(OperationKind::from_label(kind.label()), Some(kind));
     }
@@ -5028,6 +5036,7 @@ fn plans_operation_nodes_are_taller() {
         OperationKind::Print,
         OperationKind::DxfCreation,
         OperationKind::FlatListCreation,
+        OperationKind::MissingPlans,
     ] {
         assert_eq!(operation_node_height(kind), OPERATION_NODE_HEIGHT);
     }
@@ -5256,6 +5265,286 @@ fn flat_parts_excel_file_is_written() {
     // A real xlsx is a zip archive with substantial content.
     assert_eq!(&bytes[0..2], b"PK", "xlsx is a zip archive");
     assert!(bytes.len() > 500, "workbook has content ({} bytes)", bytes.len());
+}
+
+#[test]
+fn missing_plan_candidates_cover_parts_and_assemblies_only() {
+    let mut store = CanvasStore::new(Graph::new());
+    // A part input and an assembly input are candidates.
+    store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from(r"G:\SW\Piece.SLDPRT")),
+        ))
+        .unwrap();
+    store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 100.0),
+            NodeData::input(PathBuf::from(r"G:\SW\Root.SLDASM")),
+        ))
+        .unwrap();
+    // A drawing input is a plan itself, never a candidate.
+    store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 200.0),
+            NodeData::input(PathBuf::from(r"G:\SW\Root.SLDDRW")),
+        ))
+        .unwrap();
+    // BOM components with a resolved file path are candidates, parts and
+    // sub-assemblies alike.
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(300.0, 0.0),
+            part_node("REF-001", "Support", 1),
+        ))
+        .unwrap();
+    let mut sub = part_node("REF-002", "Sous-ensemble", 1);
+    if let NodeData::BomComponent {
+        is_assembly,
+        file_path,
+        ..
+    } = &mut sub
+    {
+        *is_assembly = true;
+        *file_path = Some(r"G:\SW\Sub.SLDASM".to_owned());
+    }
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(300.0, 100.0),
+            sub,
+        ))
+        .unwrap();
+    // An unresolved component (no file path) cannot be checked on disk.
+    let mut virtual_component = part_node("REF-003", "Virtuel", 1);
+    if let NodeData::BomComponent { file_path, .. } = &mut virtual_component {
+        *file_path = None;
+    }
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(300.0, 200.0),
+            virtual_component,
+        ))
+        .unwrap();
+    // Plan, operation and group nodes are never candidates.
+    store
+        .add_node(Node::new(
+            "plan",
+            CanvasPoint::new(600.0, 0.0),
+            NodeData::Plan {
+                path: PathBuf::from(r"G:\SW\Root.SLDDRW"),
+            },
+        ))
+        .unwrap();
+    store
+        .add_node(Node::new(
+            "operation",
+            CanvasPoint::new(600.0, 100.0),
+            NodeData::Operation {
+                include_children: false,
+                label: OperationKind::Plans.label().to_owned(),
+                source_paths: vec![],
+            },
+        ))
+        .unwrap();
+    store
+        .add_node(Node::container_frame(
+            "group",
+            CanvasRect::new(CanvasPoint::new(0.0, 400.0), CanvasSize::new(900.0, 600.0)),
+            NodeData::Group {
+                label: group_title(0),
+                source_paths: vec![],
+            },
+        ))
+        .unwrap();
+    // A second node carrying the same file path yields a single row.
+    store
+        .add_node(Node::new(
+            "bom_component",
+            CanvasPoint::new(300.0, 300.0),
+            part_node("REF-001", "Support", 2),
+        ))
+        .unwrap();
+
+    let rows = collect_missing_plan_candidates_from(store.graph().nodes.values());
+    // Sorted by reference; the input nodes have no properties, so their
+    // reference falls back to the file stem.
+    let files: Vec<&str> = rows.iter().map(|row| row.file.as_str()).collect();
+    assert_eq!(
+        files,
+        vec![
+            r"G:\SW\Piece.SLDPRT",
+            r"G:\SW\REF-001.SLDPRT",
+            r"G:\SW\Sub.SLDASM",
+            r"G:\SW\Root.SLDASM",
+        ]
+    );
+    assert_eq!(rows[0].reference, "Piece");
+    let support = rows
+        .iter()
+        .find(|row| row.reference == "REF-001")
+        .unwrap();
+    assert_eq!(support.designation, "Support");
+}
+
+#[test]
+fn missing_plan_rows_keep_only_files_without_a_plan() {
+    let candidates = vec![
+        MissingPlanRow {
+            reference: "REF-001".to_owned(),
+            designation: "Support".to_owned(),
+            file: r"G:\SW\A_AvecPlan.SLDPRT".to_owned(),
+        },
+        MissingPlanRow {
+            reference: "REF-002".to_owned(),
+            designation: "Equerre".to_owned(),
+            file: r"G:\SW\B_SansPlan.SLDPRT".to_owned(),
+        },
+    ];
+    // The predicate answers whether a plan exists next to the file.
+    let rows = missing_plan_rows(candidates, |path| {
+        path.to_string_lossy().contains("AvecPlan")
+    });
+    assert_eq!(
+        rows,
+        vec![MissingPlanRow {
+            reference: "REF-002".to_owned(),
+            designation: "Equerre".to_owned(),
+            file: r"G:\SW\B_SansPlan.SLDPRT".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn missing_plans_excel_file_is_written() {
+    let rows = vec![
+        MissingPlanRow {
+            reference: "REF-001".to_owned(),
+            designation: "Support".to_owned(),
+            file: r"G:\SW\Support.SLDPRT".to_owned(),
+        },
+        MissingPlanRow {
+            reference: "REF-002".to_owned(),
+            designation: "Equerre".to_owned(),
+            file: r"G:\SW\Equerre.SLDASM".to_owned(),
+        },
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "sw_flow_missing_plans_{}.xlsx",
+        std::process::id()
+    ));
+    write_missing_plans_excel(&rows, &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    // A real xlsx is a zip archive with substantial content.
+    assert_eq!(&bytes[0..2], b"PK", "xlsx is a zip archive");
+    assert!(bytes.len() > 500, "workbook has content ({} bytes)", bytes.len());
+}
+
+/// The missing-plans operation hangs off the Plans node's orange connector:
+/// its document scope is resolved by walking up past the Plans operation to
+/// the searched file node, then taking that node's whole scope.
+#[test]
+fn operation_document_scope_walks_past_operation_nodes() {
+    let mut store = CanvasStore::new(Graph::new());
+    // Assembly A with a BOM child P.
+    let a = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(0.0, 0.0),
+                NodeData::input(PathBuf::from(r"G:\SW\Root.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            assembly_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let p = store
+        .add_node(
+            Node::new(
+                "bom_component",
+                CanvasPoint::new(300.0, 0.0),
+                part_node("P", "Part", 1),
+            )
+            .with_branch_parent(a, 0)
+            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+        )
+        .unwrap();
+    // A Plans operation wired from A's purple port.
+    let plans = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(600.0, 0.0),
+                NodeData::Operation {
+                    include_children: false,
+                    label: OperationKind::Plans.label().to_owned(),
+                    source_paths: vec![PathBuf::from(r"G:\SW\Root.SLDASM")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(
+                OPERATION_NODE_WIDTH,
+                operation_node_height(OperationKind::Plans),
+            )),
+            operation_ports_for_kind(NodeId::new(), OperationKind::Plans),
+        )
+        .unwrap();
+    // The missing-plans operation wired from the Plans node's orange port.
+    let missing = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(900.0, 0.0),
+                NodeData::Operation {
+                    include_children: true,
+                    label: OperationKind::MissingPlans.label().to_owned(),
+                    source_paths: vec![],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_ports_for_kind(NodeId::new(), OperationKind::MissingPlans),
+        )
+        .unwrap();
+    let add_wire = |store: &mut CanvasStore, from: NodeId, from_key: &str, to: NodeId| {
+        let source_port = store
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == from && port.key == from_key)
+            .unwrap()
+            .id;
+        let target_port = store
+            .graph()
+            .ports
+            .values()
+            .find(|port| port.node == to && port.key == INPUT_PORT_KEY)
+            .unwrap()
+            .id;
+        store
+            .transaction(|transaction| {
+                transaction.add_edge(
+                    Edge::between_ports(from, source_port, to, target_port)
+                        .with_kind(EdgeKind::Flow),
+                )
+            })
+            .unwrap();
+    };
+    add_wire(&mut store, a, OPERATION_PORT_KEY, plans);
+    add_wire(&mut store, plans, OPERATION_ORANGE_PORT_KEY, missing);
+
+    // Both operation nodes resolve to the assembly's whole scope.
+    assert_eq!(operation_document_scope(store.graph(), plans), vec![a, p]);
+    assert_eq!(operation_document_scope(store.graph(), missing), vec![a, p]);
+    // A node with no incoming wire has no document scope.
+    assert!(operation_document_scope(store.graph(), p).is_empty());
 }
 
 #[gpui_kit::test]

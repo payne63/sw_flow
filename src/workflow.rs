@@ -249,6 +249,42 @@ pub(crate) fn operation_scope(graph: &Graph<NodeData, (), ()>, source: NodeId) -
     ids
 }
 
+/// Document scope of an operation node wired from another operation node:
+/// the missing-plans list hangs off the Plans node's orange connector, so
+/// its incoming wire leads to the Plans operation, whose own incoming wire
+/// leads to the searched file or group. Walk up past operation nodes to the
+/// document source, then return its whole scope (branch lineage and
+/// container members, like `operation_scope`). Empty when the chain has no
+/// document source or loops back on itself.
+pub(crate) fn operation_document_scope(
+    graph: &Graph<NodeData, (), ()>,
+    operation_node: NodeId,
+) -> Vec<NodeId> {
+    let mut visited = vec![operation_node];
+    let mut source = graph
+        .edges
+        .values()
+        .find(|edge| edge.target == operation_node)
+        .map(|edge| edge.source);
+    while let Some(id) = source {
+        if visited.contains(&id) {
+            return Vec::new();
+        }
+        visited.push(id);
+        match graph.nodes.get(&id) {
+            Some(node) if matches!(node.data, NodeData::Operation { .. }) => {
+                source = graph
+                    .edges
+                    .values()
+                    .find(|edge| edge.target == id)
+                    .map(|edge| edge.source);
+            }
+            _ => return operation_scope(graph, id),
+        }
+    }
+    Vec::new()
+}
+
 /// Sheet-metal component file paths under the source node of an operation
 /// node: the operation's incoming wire identifies its source, and the
 /// source's whole branch lineage is scanned for BOM components flagged as

@@ -319,6 +319,11 @@ pub(crate) enum OperationKind {
     /// one row per item reference (parts, sub-assemblies, main assembly)
     /// with quantities summed across all assemblies on screen.
     FlatListCreation,
+    /// Missing-plans list: an Excel workbook of the parts and assemblies in
+    /// a Plans operation's source scope that have no drawing (.slddrw)
+    /// sharing their name on disk. Offered on the Plans node's orange
+    /// connector only.
+    MissingPlans,
 }
 
 impl OperationKind {
@@ -331,6 +336,7 @@ impl OperationKind {
             Self::Print => "Impression Plans",
             Self::DxfCreation => "Creation des DXF",
             Self::FlatListCreation => "Creation Liste à plat",
+            Self::MissingPlans => "Liste des plans manquant",
         }
     }
 
@@ -362,6 +368,7 @@ impl OperationKind {
             Self::Print,
             Self::DxfCreation,
             Self::FlatListCreation,
+            Self::MissingPlans,
         ]
         .into_iter()
         .find(|kind| kind.matches_label(label))
