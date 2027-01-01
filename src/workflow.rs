@@ -1,4 +1,4 @@
-use crate::node_data::{NodeData, SolidWorksFileKind, group_title};
+use crate::node_data::{NodeData, OperationKind, SolidWorksFileKind, group_title};
 use jellyflow::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -25,7 +25,9 @@ pub(crate) fn is_operation_port_key(key: &str) -> bool {
 
 /// Operation ports a node type carries: assemblies have both connectors
 /// (purple for the node alone, orange for the node and its children), parts,
-/// drawings and plans purple only, groups orange only.
+/// drawings and plans purple only, groups orange only. Operation nodes carry
+/// none — except Plans operation nodes, whose orange connector opens grouped
+/// operations on the children the operation attached.
 fn desired_operation_ports(data: &NodeData) -> (bool, bool) {
     match data {
         NodeData::SolidWorksInput { file_kind, .. } => (
@@ -34,7 +36,10 @@ fn desired_operation_ports(data: &NodeData) -> (bool, bool) {
         ),
         NodeData::BomComponent { is_assembly, .. } => (true, *is_assembly),
         NodeData::Group { .. } => (false, true),
-        NodeData::Operation { .. } => (false, false),
+        NodeData::Operation { label, .. } => (
+            false,
+            OperationKind::from_label(label) == Some(OperationKind::Plans),
+        ),
         NodeData::Plan { .. } => (true, false),
     }
 }
@@ -135,6 +140,26 @@ pub(crate) fn migrate_operation_ports(graph: &mut Graph<NodeData, (), ()>) {
 /// node attaches. No white junction dots, no right-side connector.
 pub(crate) fn operation_node_ports(node: NodeId) -> [Port; 1] {
     [Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left)]
+}
+
+/// Ports of a Plans operation node: the input connector plus the orange
+/// operations connector on the right, which opens the operation menu for
+/// grouped operations on all the node's children (the attached plans).
+fn plans_operation_node_ports(node: NodeId) -> [Port; 2] {
+    [
+        Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
+        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+            .with_side(HandlePosition::Right),
+    ]
+}
+
+/// Ports of a newly created operation node, after its kind: the input
+/// connector, plus the orange connector for Plans operations.
+pub(crate) fn operation_ports_for_kind(node: NodeId, kind: OperationKind) -> Vec<Port> {
+    match kind {
+        OperationKind::Plans => plans_operation_node_ports(node).to_vec(),
+        _ => operation_node_ports(node).to_vec(),
+    }
 }
 
 /// The imported document node shares the part (BOM) nodes' size, so every

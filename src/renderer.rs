@@ -1,6 +1,6 @@
 use crate::node_data::{
-    NodeData, SolidWorksFileKind, description, operation_colors, operation_orange_colors,
-    part_number,
+    NodeData, OperationKind, SolidWorksFileKind, description, operation_colors,
+    operation_orange_colors, part_number,
 };
 use crate::editor::SwFlowEditor;
 use crate::workflow::{
@@ -727,10 +727,12 @@ pub(crate) fn create_node_renderer_with_derived_branches(
         };
         let is_operation = matches!(&node.data, NodeData::Operation { .. });
         let is_group = matches!(&node.data, NodeData::Group { .. });
+        // Plans operation nodes parent the plan cards the operation attached.
+        let is_plans_operation = matches!(&node.data, NodeData::Operation { label, .. } if
+            OperationKind::from_label(label) == Some(OperationKind::Plans));
         let handles = if is_operation {
             // Operation nodes carry a single purple input connector on the
-            // left side, below the title band. No junction dots or right
-            // connector.
+            // left side, below the title band.
             div()
                 .absolute()
                 .inset_0()
@@ -738,6 +740,37 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     // The input dot wears the operation node's own accent:
                     // purple, or orange for a node + children operation.
                     port_handle(port, HandlePosition::Left, OPERATION_INPUT_RATIO, accent_color)
+                }))
+                // Plans operation nodes parent the attached plan cards: a
+                // green junction dot at the right side center — the hierarchy
+                // links' green, like the assembly nodes' connector — where
+                // the children's branch wires land.
+                .children(is_plans_operation.then(|| {
+                    let stubs = derived_stubs(HandlePosition::Right);
+                    div()
+                        .children(
+                            stubs
+                                .into_iter()
+                                .map(|style| wire_stub(HandlePosition::Right, 0.5, style)),
+                        )
+                        .child(dot(
+                            HandlePosition::Right,
+                            0.5,
+                            SolidWorksFileKind::Assembly.colors().1,
+                            port_size,
+                            rgb(0x10141C),
+                            1.0,
+                        ))
+                }))
+                // The orange operations connector of a Plans node, below the
+                // green dot: grouped operations on all the children.
+                .children(orange_operation_port.map(|port| {
+                    port_handle(
+                        port,
+                        HandlePosition::Right,
+                        OPERATION_ORANGE_PORT_RATIO,
+                        orange_dot,
+                    )
                 }))
         } else {
             div()

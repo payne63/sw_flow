@@ -1,7 +1,7 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::{
-    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, orange_connector_entries,
-    search_nodes, show_message_dialog,
+    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, operation_source_paths,
+    orange_connector_entries, search_nodes, show_message_dialog,
 };
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{
@@ -17,8 +17,8 @@ use crate::renderer::{
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
-    free_import_position, operation_node_ports, operation_scope, sheet_metal_paths_under,
-    sync_group_memberships,
+    free_import_position, migrate_operation_ports, operation_node_ports, operation_ports_for_kind,
+    operation_scope, sheet_metal_paths_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
@@ -28,7 +28,7 @@ use gpui_kit::{AppContext as _, Focusable as _, Styled as _};
 use jellyflow::{
     BranchConnectorStyle, BranchLayoutMode, CanvasPoint, CanvasProfile, CanvasRect, CanvasSize,
     Edge, EdgeKind, EdgeRoute, EmphasisMode, Graph, GraphChange, GraphSource as _, HandlePosition,
-    Node, NodeId, NodeSizing, PortDirection, StructuralConnectorMode, ViewRect,
+    Node, NodeId, NodeSizing, Port, PortDirection, StructuralConnectorMode, ViewRect,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -3852,6 +3852,288 @@ fn plans_operation_attaches_found_plans_as_child_nodes(cx: &mut gpui_kit::TestAp
     });
 
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Plans operation nodes carry the orange connector (grouped operations on
+/// their children); other operation nodes keep the input port only. Checked
+/// through the port migration that runs when a graph is loaded.
+#[test]
+fn plans_operation_nodes_carry_the_orange_connector() {
+    let mut graph: Graph<NodeData, (), ()> = Graph::new();
+    let (plans, step) = {
+        let mut add_operation = |label: &str| {
+            let node = graph.add_node(
+                Node::new(
+                    "operation",
+                    CanvasPoint::new(0.0, 0.0),
+                    NodeData::Operation {
+                        include_children: false,
+                        label: label.to_owned(),
+                        source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                    },
+                )
+                .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            );
+            graph.add_port(
+                Port::new(node, INPUT_PORT_KEY, PortDirection::In)
+                    .with_side(HandlePosition::Left),
+            );
+            node
+        };
+        (
+            add_operation(OperationKind::Plans.label()),
+            add_operation(OperationKind::Step.label()),
+        )
+    };
+
+    migrate_operation_ports(&mut graph);
+
+    let has_port = |node: NodeId, key: &str| {
+        graph
+            .ports
+            .values()
+            .any(|port| port.node == node && port.key == key)
+    };
+    assert!(
+        has_port(plans, OPERATION_ORANGE_PORT_KEY),
+        "Plans operation node gains the orange connector"
+    );
+    assert!(
+        !has_port(step, OPERATION_ORANGE_PORT_KEY),
+        "other operation nodes keep no orange connector"
+    );
+    for node in [plans, step] {
+        assert!(
+            has_port(node, INPUT_PORT_KEY),
+            "the input port is preserved on {node:?}"
+        );
+    }
+}
+
+/// Newly created operation nodes get their ports from their kind: Plans
+/// operations carry the orange connector, the others the input port only.
+#[test]
+fn operation_ports_follow_the_operation_kind() {
+    let plans_ports = operation_ports_for_kind(NodeId::new(), OperationKind::Plans);
+    assert_eq!(plans_ports.len(), 2);
+    assert!(plans_ports.iter().any(|port| port.key == INPUT_PORT_KEY));
+    assert!(
+        plans_ports
+            .iter()
+            .any(|port| port.key == OPERATION_ORANGE_PORT_KEY)
+    );
+    for kind in [OperationKind::Step, OperationKind::Dxf, OperationKind::FlatListCreation] {
+        let ports = operation_ports_for_kind(NodeId::new(), kind);
+        assert_eq!(ports.len(), 1, "{kind:?} keeps the input port only");
+        assert_eq!(ports[0].key, INPUT_PORT_KEY);
+    }
+}
+
+/// An operation node's orange connector applies to its children only, never
+/// to the operation's own source files; a file node's orange connector still
+/// covers the node and its children.
+#[test]
+fn operation_orange_connector_targets_the_operation_children() {
+    let mut graph: Graph<NodeData, (), ()> = Graph::new();
+    let file = graph.add_node(
+        Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::input(PathBuf::from("a.SLDPRT")),
+        )
+        .with_fixed_size(CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT)),
+    );
+    let file_child = graph.add_node(
+        Node::new(
+            "solidworks_input",
+            CanvasPoint::new(300.0, 0.0),
+            NodeData::input(PathBuf::from("b.SLDPRT")),
+        )
+        .with_branch_parent(file, 0)
+        .with_fixed_size(CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT)),
+    );
+    let _ = file_child;
+    let operation = graph.add_node(
+        Node::new(
+            "operation",
+            CanvasPoint::new(0.0, 200.0),
+            NodeData::Operation {
+                include_children: false,
+                label: OperationKind::Plans.label().to_owned(),
+                source_paths: vec![PathBuf::from("piece.SLDPRT")],
+            },
+        )
+        .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+    );
+    let _plan = graph.add_node(
+        Node::new(
+            "plan",
+            CanvasPoint::new(300.0, 200.0),
+            NodeData::Plan {
+                path: PathBuf::from("piece.SLDDRW"),
+            },
+        )
+        .with_branch_parent(operation, 0)
+        .with_fixed_size(CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT)),
+    );
+
+    // Orange drag from the operation node: the children's files only.
+    assert_eq!(
+        operation_source_paths(&graph, operation, true),
+        vec![PathBuf::from("piece.SLDDRW")]
+    );
+    // A file node's orange drag still covers the node and its children.
+    assert_eq!(
+        operation_source_paths(&graph, file, true),
+        vec![PathBuf::from("a.SLDPRT"), PathBuf::from("b.SLDPRT")]
+    );
+    assert_eq!(
+        operation_source_paths(&graph, file, false),
+        vec![PathBuf::from("a.SLDPRT")]
+    );
+}
+
+#[gpui_kit::test]
+fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let plans = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::Operation {
+                    include_children: false,
+                    label: OperationKind::Plans.label().to_owned(),
+                    source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_ports_for_kind(NodeId::new(), OperationKind::Plans),
+        )
+        .unwrap();
+    let step = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(500.0, 100.0),
+                NodeData::Operation {
+                    include_children: false,
+                    label: OperationKind::Step.label().to_owned(),
+                    source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_ports_for_kind(NodeId::new(), OperationKind::Step),
+        )
+        .unwrap();
+    // A plan child below the Plans node, so the junction dot has a branch.
+    let _plan = store
+        .add_node_with_ports(
+            Node::new(
+                "plan",
+                CanvasPoint::new(100.0, 250.0),
+                NodeData::Plan {
+                    path: PathBuf::from("piece.SLDDRW"),
+                },
+            )
+            .with_branch_parent(plans, 0)
+            .with_fixed_size(CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT)),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured_rects
+            .borrow_mut()
+            .insert(ctx.item.id, ctx.item.screen_rect());
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(1200.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("plans-connectors", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rects = rects.borrow().clone();
+
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        // A small painted dot of `color` inside the given rect, on its right
+        // side when `right_side` is set.
+        let dot_near = |x: f32, y: f32, w: f32, h: f32, color: gpui::Hsla, right_side: bool| {
+            quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= x - 2.0
+                    && center.0 <= x + w + 2.0
+                    && center.1 >= y - 2.0
+                    && center.1 <= y + h + 2.0
+                    && (!right_side || center.0 >= x + w - 20.0)
+                    && quad.background.as_solid() == Some(color)
+            })
+        };
+        let green: gpui::Hsla = gpui_kit::rgb(0x4CDE86).into();
+        let orange: gpui::Hsla = gpui_kit::rgb(0xE67E22).into();
+        let plans_rect = rects.get(&plans).copied().expect("plans rect captured");
+        let step_rect = rects.get(&step).copied().expect("step rect captured");
+        assert!(
+            dot_near(
+                plans_rect.origin.x,
+                plans_rect.origin.y,
+                plans_rect.size.width,
+                plans_rect.size.height,
+                green,
+                true
+            ),
+            "green junction dot missing on the Plans node"
+        );
+        assert!(
+            dot_near(
+                plans_rect.origin.x,
+                plans_rect.origin.y,
+                plans_rect.size.width,
+                plans_rect.size.height,
+                orange,
+                true
+            ),
+            "orange connector dot missing on the Plans node"
+        );
+        assert!(
+            !dot_near(
+                step_rect.origin.x,
+                step_rect.origin.y,
+                step_rect.size.width,
+                step_rect.size.height,
+                green,
+                true
+            ),
+            "no green junction dot on a plain operation node"
+        );
+        assert!(
+            !dot_near(
+                step_rect.origin.x,
+                step_rect.origin.y,
+                step_rect.size.width,
+                step_rect.size.height,
+                orange,
+                true
+            ),
+            "no orange connector dot on a plain operation node"
+        );
+    });
 }
 
 /// A BOM part node with a reference and designation.

@@ -11,7 +11,7 @@ use crate::renderer::{
 use crate::workflow::{
     assembly_node_ports, branch_lineage, collision_obstacles, downward_shift_to_clear,
     file_node_ports, free_import_position, is_operation_port_key, migrate_operation_ports,
-    operation_node_ports, operation_scope, sheet_metal_paths_under, sync_group_memberships,
+    operation_ports_for_kind, operation_scope, sheet_metal_paths_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
     INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
     SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
@@ -60,15 +60,26 @@ struct CreateOperationNode {
 
 /// Files an operation created from `source` applies to: the source node's own
 /// paths, plus every branch descendant's paths when the drag came from the
-/// orange connector (source node + all children). Duplicate files are kept
+/// orange connector (source node + all children). An operation node's orange
+/// connector is the exception: it covers the operation's children only (the
+/// nodes it produced), never its own source files. Duplicate files are kept
 /// once, case-insensitively.
-fn operation_source_paths(
+pub(crate) fn operation_source_paths(
     graph: &Graph<NodeData, (), ()>,
     source: NodeId,
     include_children: bool,
 ) -> Vec<PathBuf> {
+    let source_is_operation = graph
+        .nodes
+        .get(&source)
+        .is_some_and(|node| matches!(node.data, NodeData::Operation { .. }));
     let nodes: Vec<NodeId> = if include_children {
-        branch_lineage(graph, source)
+        let lineage = branch_lineage(graph, source);
+        if source_is_operation {
+            lineage.into_iter().filter(|id| *id != source).collect()
+        } else {
+            lineage
+        }
     } else {
         vec![source]
     };
@@ -735,8 +746,11 @@ impl SwFlowEditor {
         };
 
         // The orange connector covers the source node and all its children;
-        // the purple one covers the source node alone.
-        let (source_paths, include_children, source_is_assembly) = {
+        // the purple one covers the source node alone. An operation node's
+        // orange connector covers its children only (see
+        // operation_source_paths), so the orange-only menu extras — built for
+        // file sources — do not apply there.
+        let (source_paths, include_children, source_is_assembly, source_is_operation) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             let include_children = graph
@@ -747,10 +761,15 @@ impl SwFlowEditor {
                 .nodes
                 .get(&drop.from.node)
                 .is_some_and(|node| node.data.is_assembly_node());
+            let source_is_operation = graph
+                .nodes
+                .get(&drop.from.node)
+                .is_some_and(|node| matches!(node.data, NodeData::Operation { .. }));
             (
                 operation_source_paths(graph, drop.from.node, include_children),
                 include_children,
                 source_is_assembly,
+                source_is_operation,
             )
         };
         if source_paths.is_empty() {
@@ -821,8 +840,10 @@ impl SwFlowEditor {
             entries
         };
         // Entries that belong to the orange connector (source node +
-        // children) only, never to the purple node-only one.
-        if include_children {
+        // children) only, never to the purple node-only one. An operation
+        // node's orange connector targets its children, so the file-source
+        // extras (flat list, multi-DXF) are skipped there.
+        if include_children && !source_is_operation {
             orange_connector_entries(&mut entries, source_is_assembly);
         }
         if entries.is_empty() {
@@ -875,8 +896,10 @@ impl SwFlowEditor {
                     },
                 )
                 .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
-                let target =
-                    transaction.add_node_with_ports(node, operation_node_ports(NodeId::new()))?;
+                let target = transaction.add_node_with_ports(
+                    node,
+                    operation_ports_for_kind(NodeId::new(), action.operation),
+                )?;
                 // The wire starts at the operations port the drag came from
                 // (purple or orange), not at the hierarchy-side `out` dot.
                 let source_port = action.source_port;
