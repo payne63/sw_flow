@@ -175,6 +175,10 @@ pub(crate) struct SwFlowEditor {
     /// branch subtree (children, grandchildren…). Mirrored into the canvas
     /// profile's `gestures.carry_branch_subtree`.
     pub(crate) move_children_with_parent: bool,
+    /// Selection bar item currently hovered, if any: its tooltip is rendered
+    /// while hovered. GPUI has no built-in tooltip, and toggling `display`
+    /// from a hover style would paint the tooltip before its prepaint.
+    hovered_selection_item: Option<String>,
     /// Current stage message of each running operation node, shown on the
     /// node's card while its Process action runs on a worker thread.
     operation_stages: HashMap<NodeId, String>,
@@ -451,6 +455,7 @@ impl SwFlowEditor {
             search_input,
             search_hits: 0,
             move_children_with_parent: false,
+            hovered_selection_item: None,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
@@ -1696,20 +1701,31 @@ fn selection_bar(
         canvas.engine().view().is_collapsed(nodes[0])
     });
     let fold_label = if folded { "Dépliage" } else { "Pliage" };
-    // (id, displayed text, accessibility name, enabled, action). The delete
-    // item shows a heavy cross (U+2716) while its accessibility name stays
-    // "Supprimer" for tests and screen readers.
+    // The fold icon follows the tree convention rather than the action:
+    // ▼ while the branch is open, ▶ once it is folded.
+    let fold_icon = if folded {
+        "\u{25B6}\u{FE0E}"
+    } else {
+        "\u{25BC}\u{FE0E}"
+    };
+    // (id, icon, accessibility name — also the tooltip text —, enabled,
+    // action). Icons are plain UTF-8 glyphs, no image files. They are chosen
+    // without emoji presentation so they render monochrome (the information
+    // source U+2139 and the heavy cross U+2716 still rendered as colored
+    // emoji despite the text variation selector); the play triangle U+25B6
+    // keeps the text variation selector (U+FE0E) for the same reason.
+    // Accessibility names stay unchanged for tests and screen readers.
     let items: [(&str, &str, &str, bool, SelectionBarAction); 4] = [
         (
             "properties",
-            "Prop.",
+            "\u{2630}",
             "Propriétés",
             properties.is_some(),
             SelectionBarAction::Properties,
         ),
         (
             "fold",
-            fold_label,
+            fold_icon,
             fold_label,
             has_children,
             SelectionBarAction::ToggleFold,
@@ -1717,10 +1733,16 @@ fn selection_bar(
         // Grouping needs at least two nodes; the frame it creates carries the
         // purple operations port, so a grouped operation applies to every
         // member file.
-        ("group", "Group", "Group", nodes.len() >= 2, SelectionBarAction::Group),
+        (
+            "group",
+            "\u{29C9}",
+            "Grouper",
+            nodes.len() >= 2,
+            SelectionBarAction::Group,
+        ),
         (
             "delete",
-            "\u{2716}",
+            "\u{2717}",
             "Supprimer",
             true,
             SelectionBarAction::Delete,
@@ -1731,6 +1753,10 @@ fn selection_bar(
     let border = hsla(0.62, 0.22, 0.33, 1.0);
     let text = hsla(0.61, 0.16, 0.93, 1.0);
     let hover = hsla(0.62, 0.24, 0.25, 1.0);
+    // Selection bar item whose tooltip is shown, if the mouse hovers one.
+    let hovered_item = host
+        .upgrade()
+        .and_then(|editor| editor.read(cx).hovered_selection_item.clone());
     div()
         .flex()
         .items_center()
@@ -1741,28 +1767,61 @@ fn selection_bar(
         .border_color(border)
         .bg(surface)
         .shadow_md()
-        .children(items.into_iter().map(|(id, label, aria, enabled, action)| {
+        .children(items.into_iter().map(|(id, icon, aria, enabled, action)| {
             let host = host.clone();
+            let hover_host = host.clone();
             let nodes = nodes.clone();
             let properties = properties.clone();
+            let show_tooltip = hovered_item.as_deref() == Some(id);
             let button = div()
                 .id(format!("selection-bar-{id}"))
                 .test_support()
                 .aria_label(aria)
                 .h(px(24.0))
-                .min_w(px(24.0))
-                .px(px(7.0))
+                .w(px(24.0))
                 .rounded(px(5.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(11.0))
+                .text_size(px(14.0))
                 .font_medium()
                 .text_color(text)
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(label);
+                .on_hover(move |hovered, _, cx| {
+                    let _ = hover_host.update(cx, |this, cx| {
+                        if *hovered {
+                            this.hovered_selection_item = Some(id.to_owned());
+                        } else if this.hovered_selection_item.as_deref() == Some(id) {
+                            this.hovered_selection_item = None;
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(icon)
+                // Tooltip: only rendered while the button is hovered, so it
+                // is prepainted in the same frame it paints.
+                .children(show_tooltip.then(|| {
+                    div()
+                        .absolute()
+                        .top(px(26.0))
+                        .left(px(0.0))
+                        .flex()
+                        .items_center()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(surface)
+                        .shadow_md()
+                        .text_size(px(11.0))
+                        .font_medium()
+                        .text_color(text)
+                        .whitespace_nowrap()
+                        .child(aria)
+                }));
             if enabled {
                 button.on_click(move |_, window, cx| {
                     let _ = host.update(cx, |this, cx| match action {
