@@ -171,6 +171,10 @@ pub(crate) struct SwFlowEditor {
     pub(crate) canvas: Entity<FlowCanvas<CanvasStore>>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_hits: usize,
+    /// Top-strip checkbox: when enabled, dragging a node carries its whole
+    /// branch subtree (children, grandchildren…). Mirrored into the canvas
+    /// profile's `gestures.carry_branch_subtree`.
+    pub(crate) move_children_with_parent: bool,
     /// Current stage message of each running operation node, shown on the
     /// node's card while its Process action runs on a worker thread.
     operation_stages: HashMap<NodeId, String>,
@@ -342,6 +346,10 @@ impl SwFlowEditor {
         // Pan the canvas with the right mouse button instead of the middle
         // one (the workflow preset defaults to PanButtons::Middle).
         canvas_profile.bindings.pan_button = PanButtons::Right;
+        // Dragging a parent carries its whole branch subtree only when the
+        // top-strip checkbox enables it (off by default); the checkbox
+        // updates the profile at runtime through set_profile.
+        canvas_profile.gestures.carry_branch_subtree = false;
 
         canvas_profile.connection.show_node_connect_handles = false;
         canvas_profile.connection.node_connect_handle_sides =
@@ -442,6 +450,7 @@ impl SwFlowEditor {
             canvas,
             search_input,
             search_hits: 0,
+            move_children_with_parent: false,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
         }
@@ -865,6 +874,24 @@ impl SwFlowEditor {
         });
         let focus = self.canvas.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+    }
+
+    /// Top-strip checkbox: enable or disable carrying a dragged node's whole
+    /// branch subtree. The flag is mirrored into the canvas profile at
+    /// runtime; while it is on, holding Alt at pointer-down still detaches a
+    /// single card (jellyflow's `alt_disables_drag_carry`).
+    pub(crate) fn toggle_move_children_with_parent(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_children_with_parent = !self.move_children_with_parent;
+        let enabled = self.move_children_with_parent;
+        let mut profile = self.canvas.read(cx).profile();
+        profile.gestures.carry_branch_subtree = enabled;
+        self.canvas
+            .update(cx, |canvas, cx| canvas.set_profile(profile, cx));
+        cx.notify();
     }
 
     /// Recompute the search hits and project them onto the canvas as an
@@ -1932,6 +1959,62 @@ impl Render for SwFlowEditor {
                                         this.fit_view(window, cx);
                                     }),
                                 ),
+                            )
+                            .child(separator())
+                            .child(
+                                // Checkbox: dragging a parent carries its
+                                // whole branch subtree when checked.
+                                div()
+                                    .id("move-children-with-parent")
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(7.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .hover(|style| style.bg(hsla(0.62, 0.18, 0.22, 1.0)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_move_children_with_parent(window, cx);
+                                    }))
+                                    .child(
+                                        // The box: grey outline when
+                                        // unchecked, accent outline and fill
+                                        // when checked.
+                                        div()
+                                            .flex_none()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(3.0))
+                                            .border_1()
+                                            .border_color(if self.move_children_with_parent {
+                                                rgb(0x66B8F6)
+                                            } else {
+                                                rgb(0x9FB3C8)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .children(self.move_children_with_parent.then(|| {
+                                                div()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded(px(2.0))
+                                                    .bg(rgb(0x66B8F6))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            // Same font and ink as the strip
+                                            // buttons.
+                                            .text_size(px(16.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x9FB3C8))
+                                            .child("Déplacer avec les enfants"),
+                                    ),
                             )
                             .child(separator())
                             // Spacer pushing the search field to the right end

@@ -4080,3 +4080,74 @@ fn is_assembly_node_distinguishes_assembly_nodes() {
     }
     .is_assembly_node());
 }
+
+/// The top-strip checkbox mirrors its state into the canvas profile's
+/// `carry_branch_subtree` gesture, both ways, and starts disabled.
+#[gpui_kit::test]
+fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    // Off by default, in the editor flag and in the canvas profile.
+    ui.read(|cx| {
+        assert!(!editor.read(cx).move_children_with_parent);
+        assert!(
+            !editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .profile()
+                .gestures
+                .carry_branch_subtree
+        );
+    });
+
+    // Toggling on mirrors the flag into the profile.
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_move_children_with_parent(window, cx);
+        });
+    });
+    ui.read(|cx| {
+        assert!(editor.read(cx).move_children_with_parent);
+        assert!(
+            editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .profile()
+                .gestures
+                .carry_branch_subtree
+        );
+    });
+
+    // Toggling back off clears it again.
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_move_children_with_parent(window, cx);
+        });
+    });
+    ui.read(|cx| {
+        assert!(!editor.read(cx).move_children_with_parent);
+        assert!(
+            !editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .profile()
+                .gestures
+                .carry_branch_subtree
+        );
+    });
+}
