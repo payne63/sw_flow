@@ -1,12 +1,12 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::{
-    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, format_measure, operation_source_paths,
-    orange_connector_entries, search_nodes, show_message_dialog,
+    SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, drop_plan_dxf_entry, format_measure,
+    operation_source_paths, orange_connector_entries, search_nodes, show_message_dialog,
 };
 use crate::flatlist::{FlatPartRow, collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
-    operation_orange_colors,
+    operation_orange_colors, plan_colors,
 };
 use crate::operations::find_plan_files;
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
@@ -17,7 +17,8 @@ use crate::renderer::{
 };
 use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
-    free_import_position, migrate_operation_ports, operation_node_ports, operation_ports_for_kind,
+    free_import_position, migrate_operation_ports, operation_node_height, operation_node_ports,
+    operation_ports_for_kind,
     operation_scope, sheet_metal_paths_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
@@ -455,6 +456,73 @@ fn dotted_wire_style_targets_operation_nodes_only(cx: &mut gpui_kit::TestAppCont
         assert_eq!(orange_style.dash, Some(Some((10.0, 5.0))));
 
         let default_style = edge_style(&store, &target(operation, part), cx);
+        assert_eq!(default_style, jellyflow_gpui_kit::EdgeStyle::new());
+    });
+}
+
+/// Branch wires that land on a plan card wear the plan yellow, like the plan
+/// cards' parent-side dot; other wires keep the default style.
+#[gpui_kit::test]
+fn plan_branch_wires_wear_the_plan_yellow(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let plans_operation = store
+        .add_node(Node::new(
+            "operation",
+            CanvasPoint::new(0.0, 0.0),
+            NodeData::Operation {
+                include_children: false,
+                label: OperationKind::Plans.label().to_owned(),
+                source_paths: vec![PathBuf::from("piece.SLDPRT")],
+            },
+        ))
+        .unwrap();
+    let plan = store
+        .add_node(
+            Node::new(
+                "plan",
+                CanvasPoint::new(300.0, 0.0),
+                NodeData::Plan {
+                    path: PathBuf::from("piece.SLDDRW"),
+                },
+            )
+            .with_branch_parent(plans_operation, 0),
+        )
+        .unwrap();
+    let part = store
+        .add_node(Node::new(
+            "solidworks_input",
+            CanvasPoint::new(0.0, 200.0),
+            NodeData::input(PathBuf::from("piece.SLDPRT")),
+        ))
+        .unwrap();
+    let store = cx.new(|_| store);
+
+    cx.update(|cx| {
+        let target = |source, target| jellyflow::EdgeStyleTarget::Edge {
+            view_edge: jellyflow::ViewEdgeId::Authored(jellyflow::EdgeId::from_u64(1)),
+            source,
+            target,
+            effective_source: source,
+            effective_target: target,
+            branch_depth: 0,
+            root_branch: None,
+            kind: EdgeKind::Structural,
+            selected: false,
+            hovered: false,
+            proxied: false,
+            marked_for_cut: false,
+            splice_target: false,
+            emphasis: jellyflow::NodeEmphasis::Normal,
+        };
+        // The branch wire from the Plans operation node to its plan card.
+        let plan_style = edge_style(&store, &target(plans_operation, plan), cx);
+        assert_eq!(
+            plan_style,
+            jellyflow_gpui_kit::EdgeStyle::new().with_color(plan_colors().1.into())
+        );
+        // A wire that does not land on a plan keeps the default style.
+        let default_style = edge_style(&store, &target(plans_operation, part), cx);
         assert_eq!(default_style, jellyflow_gpui_kit::EdgeStyle::new());
     });
 }
@@ -1761,6 +1829,8 @@ fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestApp
                 && (bounds.size.height - group_rect.size.height).abs() < 0.05
                 && quad.background.as_solid() == Some(gpui_kit::rgba(0x181E2A70).into())
         });
+        // Group frames paint no hierarchy dot anymore: only the orange
+        // operations connector remains.
         let group_dot_painted = quads.iter().any(|quad| {
             let bounds = painted_quad_bounds(quad, scale);
             let center = bounds_center(&bounds);
@@ -1788,7 +1858,10 @@ fn shader_cards_paint_all_categories_and_port_accents(cx: &mut gpui_kit::TestApp
                 && quad.background.as_solid() == Some(gpui_kit::rgb(0xE67E22).into())
         });
         assert!(group_surface_painted, "translucent group surface missing");
-        assert!(group_dot_painted, "group hierarchy dot missing");
+        assert!(
+            !group_dot_painted,
+            "group frames paint no hierarchy dot anymore"
+        );
         assert!(
             group_operation_dot_painted,
             "group orange operation dot missing"
@@ -2450,8 +2523,8 @@ fn file_nodes_carry_only_the_operations_ports() {
     assert_eq!(bom_ports.len(), 1);
     assert_eq!(bom_ports[0].key, OPERATION_PORT_KEY);
 
-    // A group carries the orange node + children connector only, next to its
-    // hierarchy in/out ports.
+    // A group carries the orange node + children connector only: no hierarchy
+    // in/out ports anymore.
     let group = store
         .add_node_with_ports(
             Node::new(
@@ -2471,10 +2544,7 @@ fn file_nodes_carry_only_the_operations_ports() {
         .map(|port| port.key.as_str())
         .collect();
     group_keys.sort_unstable();
-    assert_eq!(
-        group_keys,
-        vec![INPUT_PORT_KEY, OPERATION_ORANGE_PORT_KEY, OUTPUT_PORT_KEY]
-    );
+    assert_eq!(group_keys, vec![OPERATION_ORANGE_PORT_KEY]);
 }
 
 #[gpui_kit::test]
@@ -3916,6 +3986,69 @@ fn plans_operation_nodes_carry_the_orange_connector() {
     }
 }
 
+/// Loading an older graph drops the hierarchy ports of group frames: only
+/// the orange connector remains. Operation input ports are untouched.
+#[test]
+fn migrate_operation_ports_drops_group_hierarchy_ports() {
+    let mut graph: Graph<NodeData, (), ()> = Graph::new();
+    let group = graph.add_node(Node::container_frame(
+        "group",
+        CanvasRect::new(CanvasPoint::new(0.0, 0.0), CanvasSize::new(400.0, 300.0)),
+        NodeData::Group {
+            label: group_title(0),
+            source_paths: vec![],
+        },
+    ));
+    for (key, direction, side) in [
+        (INPUT_PORT_KEY, PortDirection::In, HandlePosition::Left),
+        (OUTPUT_PORT_KEY, PortDirection::Out, HandlePosition::Right),
+        (
+            OPERATION_ORANGE_PORT_KEY,
+            PortDirection::Out,
+            HandlePosition::Right,
+        ),
+    ] {
+        graph.add_port(Port::new(group, key, direction).with_side(side));
+    }
+    // An operation node keeps its input port through the migration.
+    let operation = graph.add_node(
+        Node::new(
+            "operation",
+            CanvasPoint::new(0.0, 400.0),
+            NodeData::Operation {
+                include_children: false,
+                label: OperationKind::Step.label().to_owned(),
+                source_paths: vec![],
+            },
+        )
+        .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+    );
+    graph.add_port(
+        Port::new(operation, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
+    );
+
+    migrate_operation_ports(&mut graph);
+
+    let group_keys: Vec<&str> = graph
+        .ports
+        .values()
+        .filter(|port| port.node == group)
+        .map(|port| port.key.as_str())
+        .collect();
+    assert_eq!(
+        group_keys,
+        vec![OPERATION_ORANGE_PORT_KEY],
+        "a group frame keeps only its orange connector"
+    );
+    assert!(
+        graph
+            .ports
+            .values()
+            .any(|port| port.node == operation && port.key == INPUT_PORT_KEY),
+        "the operation input port is preserved"
+    );
+}
+
 /// Newly created operation nodes get their ports from their kind: Plans
 /// operations carry the orange connector, the others the input port only.
 #[test]
@@ -4000,7 +4133,9 @@ fn operation_orange_connector_targets_the_operation_children() {
 }
 
 #[gpui_kit::test]
-fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::TestAppContext) {
+fn plans_operation_node_paints_yellow_junction_and_orange_connectors(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     cx.update(gpui_kit::init);
     let mut store = CanvasStore::new(Graph::new());
     let plans = store
@@ -4014,7 +4149,10 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
                     source_paths: vec![PathBuf::from("piece.SLDPRT")],
                 },
             )
-            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            .with_fixed_size(CanvasSize::new(
+                OPERATION_NODE_WIDTH,
+                operation_node_height(OperationKind::Plans),
+            )),
             operation_ports_for_kind(NodeId::new(), OperationKind::Plans),
         )
         .unwrap();
@@ -4029,7 +4167,10 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
                     source_paths: vec![PathBuf::from("piece.SLDPRT")],
                 },
             )
-            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            .with_fixed_size(CanvasSize::new(
+                OPERATION_NODE_WIDTH,
+                operation_node_height(OperationKind::Step),
+            )),
             operation_ports_for_kind(NodeId::new(), OperationKind::Step),
         )
         .unwrap();
@@ -4091,7 +4232,7 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
                     && quad.background.as_solid() == Some(color)
             })
         };
-        let green: gpui::Hsla = gpui_kit::rgb(0x4CDE86).into();
+        let yellow: gpui::Hsla = gpui_kit::rgb(0xF2C94C).into();
         let orange: gpui::Hsla = gpui_kit::rgb(0xE67E22).into();
         let plans_rect = rects.get(&plans).copied().expect("plans rect captured");
         let step_rect = rects.get(&step).copied().expect("step rect captured");
@@ -4101,10 +4242,10 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
                 plans_rect.origin.y,
                 plans_rect.size.width,
                 plans_rect.size.height,
-                green,
+                yellow,
                 true
             ),
-            "green junction dot missing on the Plans node"
+            "yellow junction dot missing on the Plans node"
         );
         assert!(
             dot_near(
@@ -4123,10 +4264,10 @@ fn plans_operation_node_paints_green_and_orange_connectors(cx: &mut gpui_kit::Te
                 step_rect.origin.y,
                 step_rect.size.width,
                 step_rect.size.height,
-                green,
+                yellow,
                 true
             ),
-            "no green junction dot on a plain operation node"
+            "no yellow junction dot on a plain operation node"
         );
         assert!(
             !dot_near(
@@ -4353,6 +4494,634 @@ fn selection_bar_offers_open_for_file_nodes(cx: &mut gpui_kit::TestAppContext) {
         let store = editor.read(cx).entity_graph_store.read(cx);
         assert!(store.graph().nodes.contains_key(&operation));
         assert!(store.graph().nodes.contains_key(&part));
+    });
+}
+
+/// The reload action targets assembly nodes with a resolvable document path
+/// only: assembly file nodes and BOM sub-assemblies with a known file.
+#[test]
+fn reloadable_assembly_path_covers_assembly_nodes_only() {
+    assert_eq!(
+        NodeData::input(PathBuf::from("assembly.SLDASM")).reloadable_assembly_path(),
+        Some(Path::new("assembly.SLDASM"))
+    );
+    assert_eq!(
+        NodeData::input(PathBuf::from("piece.SLDPRT")).reloadable_assembly_path(),
+        None
+    );
+    assert_eq!(
+        NodeData::input(PathBuf::from("plan.SLDDRW")).reloadable_assembly_path(),
+        None
+    );
+    assert_eq!(
+        NodeData::Plan {
+            path: PathBuf::from("piece.SLDDRW"),
+        }
+        .reloadable_assembly_path(),
+        None
+    );
+    let bom_node = |is_assembly: bool, file_path: Option<&str>| NodeData::BomComponent {
+        name: "Node".to_owned(),
+        path: "node@Root".to_owned(),
+        file_path: file_path.map(str::to_owned),
+        is_assembly,
+        suppressed: false,
+        hidden: false,
+        quantity: 1,
+        properties: CustomProperties::new(),
+        sheet_metal: Default::default(),
+    };
+    assert_eq!(
+        bom_node(true, Some(r"C:\components\Sub.SLDASM")).reloadable_assembly_path(),
+        Some(Path::new(r"C:\components\Sub.SLDASM"))
+    );
+    assert_eq!(bom_node(true, None).reloadable_assembly_path(), None);
+    assert_eq!(
+        bom_node(false, Some(r"C:\components\Part.SLDPRT")).reloadable_assembly_path(),
+        None
+    );
+}
+
+/// Reloading the children of an assembly node rebuilds the BOM subtree from
+/// the freshly read file, re-attaches the operation wires that were anchored
+/// in the old subtree to the reloaded node with the same document path, and
+/// lands in a single undo step.
+#[gpui_kit::test]
+fn apply_reload_rebuilds_children_and_reattaches_operation_wires(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let assembly_v1 = || sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![
+            component("Part1", "part1@Root", false, vec![]),
+            component(
+                "Sub",
+                "sub@Root",
+                true,
+                vec![component("Part2", "part2@Sub/sub@Root", false, vec![])],
+            ),
+        ],
+    };
+
+    let (assembly_node, operation, old_part1, old_part1_pos) = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let assembly_node = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "solidworks_input",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::input(PathBuf::from("assembly.SLDASM")),
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        SOLIDWORKS_NODE_WIDTH,
+                        SOLIDWORKS_NODE_HEIGHT,
+                    )),
+                    assembly_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                assembly_node,
+                assembly_v1(),
+                CanvasPoint::new(100.0 + BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP, 100.0),
+            )
+            .unwrap();
+        });
+        let operation = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(1200.0, 600.0),
+                        NodeData::Operation {
+                            include_children: false,
+                            label: OperationKind::Step.label().to_owned(),
+                            source_paths: vec![],
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        // Wire the operation to the Part1 child, like a drag from its purple
+        // connector would.
+        let (old_part1, old_part1_pos) = store.update(cx, |store, _| {
+            let graph = store.graph();
+            let part1 = graph
+                .nodes
+                .values()
+                .find(|node| {
+                    node.data.openable_file_path().is_some_and(|path| {
+                        path.to_string_lossy().ends_with("Part1.SLDPRT")
+                    })
+                })
+                .unwrap()
+                .id;
+            let source_port = graph
+                .ports
+                .values()
+                .find(|port| port.node == part1 && port.key == OPERATION_PORT_KEY)
+                .unwrap()
+                .id;
+            let target_port = graph
+                .ports
+                .values()
+                .find(|port| port.node == operation && port.key == INPUT_PORT_KEY)
+                .unwrap()
+                .id;
+            store
+                .transaction(|transaction| {
+                    transaction.add_edge(
+                        Edge::between_ports(part1, source_port, operation, target_port)
+                            .with_kind(EdgeKind::Flow),
+                    )
+                })
+                .unwrap();
+            let pos = store.graph().nodes.get(&part1).unwrap().pos;
+            (part1, pos)
+        });
+        (assembly_node, operation, old_part1, old_part1_pos)
+    });
+    ui.refresh().unwrap();
+
+    // Reload with a file that gained a component: the subtree is rebuilt.
+    let assembly_v2 = {
+        let mut assembly = assembly_v1();
+        assembly
+            .components
+            .push(component("Part3", "part3@Root", false, vec![]));
+        assembly
+    };
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.apply_reload(assembly_node, assembly_v2, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+
+    let new_part1 = ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        // The old subtree is gone, the operation node survives.
+        assert!(!graph.nodes.contains_key(&old_part1));
+        assert!(graph.nodes.contains_key(&operation));
+        // The rebuilt subtree has the three old components plus Part3.
+        let subtree: Vec<NodeId> = branch_lineage(graph, assembly_node)
+            .into_iter()
+            .filter(|id| *id != assembly_node)
+            .collect();
+        assert_eq!(subtree.len(), 4, "reloaded subtree has every component");
+        // The reloaded Part1 sits where the old one was and carries the wire.
+        let part1 = subtree
+            .iter()
+            .find(|id| {
+                graph.nodes.get(*id).unwrap().data.openable_file_path().is_some_and(
+                    |path| path.to_string_lossy().ends_with("Part1.SLDPRT"),
+                )
+            })
+            .copied()
+            .expect("reloaded Part1 node");
+        assert_eq!(graph.nodes.get(&part1).unwrap().pos, old_part1_pos);
+        assert!(
+            graph
+                .edges
+                .values()
+                .any(|edge| edge.source == part1 && edge.target == operation),
+            "the operation wire is re-attached to the reloaded Part1"
+        );
+        assert!(
+            !graph.edges.values().any(|edge| edge.source == old_part1),
+            "the old wire is gone with the old node"
+        );
+        part1
+    });
+
+    // One undo step restores the previous children and their wire.
+    ui.dispatch_keystroke(
+        window_handle,
+        gpui_kit::Keystroke::parse("ctrl-z").unwrap(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        assert!(
+            graph.nodes.contains_key(&old_part1),
+            "undo restores the old subtree"
+        );
+        assert!(
+            !graph.nodes.contains_key(&new_part1),
+            "undo removes the reloaded nodes"
+        );
+        assert!(
+            graph
+                .edges
+                .values()
+                .any(|edge| edge.source == old_part1 && edge.target == operation),
+            "undo restores the old wire"
+        );
+    });
+}
+
+/// Reloading keeps the group frames: the rebuilt children land inside the
+/// frames that encompassed the old ones, and membership and titles are
+/// re-derived geometrically.
+#[gpui_kit::test]
+fn apply_reload_keeps_group_frames_and_memberships(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let assembly_v1 = || sw_file_direct_acces::Assembly {
+        name: "Root".to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components: vec![
+            component("Part1", "part1@Root", false, vec![]),
+            component(
+                "Sub",
+                "sub@Root",
+                true,
+                vec![component("Part2", "part2@Sub/sub@Root", false, vec![])],
+            ),
+        ],
+    };
+
+    let (assembly_node, frame, old_children) = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let assembly_node = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "solidworks_input",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::input(PathBuf::from("assembly.SLDASM")),
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        SOLIDWORKS_NODE_WIDTH,
+                        SOLIDWORKS_NODE_HEIGHT,
+                    )),
+                    assembly_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                assembly_node,
+                assembly_v1(),
+                CanvasPoint::new(100.0 + BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP, 100.0),
+            )
+            .unwrap();
+        });
+        // A group frame encompassing the whole BOM cluster.
+        let frame = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::container_frame(
+                        "group",
+                        CanvasRect::new(
+                            CanvasPoint::new(370.0, 80.0),
+                            CanvasSize::new(900.0, 500.0),
+                        ),
+                        NodeData::Group {
+                            label: group_title(0),
+                            source_paths: vec![],
+                        },
+                    ),
+                    workflow_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        let old_children = store.update(cx, |store, _| {
+            sync_group_memberships(store);
+            branch_lineage(store.graph(), assembly_node)
+                .into_iter()
+                .filter(|id| *id != assembly_node)
+                .collect::<Vec<_>>()
+        });
+        (assembly_node, frame, old_children)
+    });
+    ui.refresh().unwrap();
+
+    // The frame gathered the three children before the reload.
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        for id in &old_children {
+            assert_eq!(
+                graph.nodes.get(id).unwrap().container,
+                Some(frame),
+                "child {id:?} joined the frame before the reload"
+            );
+        }
+        match &graph.nodes.get(&frame).unwrap().data {
+            NodeData::Group { label, .. } => assert_eq!(label, "Groupe de 3 fichiers"),
+            _ => panic!("frame data changed kind"),
+        }
+    });
+
+    // Reload with a file that gained a component.
+    let assembly_v2 = {
+        let mut assembly = assembly_v1();
+        assembly
+            .components
+            .push(component("Part3", "part3@Root", false, vec![]));
+        assembly
+    };
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.apply_reload(assembly_node, assembly_v2, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        // The frame survives, the old children are gone.
+        assert!(graph.nodes.contains_key(&frame));
+        for id in &old_children {
+            assert!(!graph.nodes.contains_key(id));
+        }
+        // Every rebuilt child — including the new Part3 — is back inside the
+        // frame, and the title follows the member count.
+        let subtree: Vec<NodeId> = branch_lineage(graph, assembly_node)
+            .into_iter()
+            .filter(|id| *id != assembly_node)
+            .collect();
+        assert_eq!(subtree.len(), 4);
+        for id in &subtree {
+            assert_eq!(
+                graph.nodes.get(id).unwrap().container,
+                Some(frame),
+                "reloaded child {id:?} rejoined the frame"
+            );
+        }
+        match &graph.nodes.get(&frame).unwrap().data {
+            NodeData::Group { label, .. } => assert_eq!(label, "Groupe de 4 fichiers"),
+            _ => panic!("frame data changed kind"),
+        }
+    });
+}
+
+/// A plan node source offers no DXF entry in the operation menu; other
+/// sources keep their entries untouched.
+#[test]
+fn plan_source_menu_drops_the_dxf_entry() {
+    let drawing_entries: Vec<(OperationKind, &'static str)> = SolidWorksFileKind::Drawing
+        .operations()
+        .iter()
+        .map(|kind| (*kind, kind.label()))
+        .collect();
+    let mut entries = drawing_entries.clone();
+    drop_plan_dxf_entry(&mut entries, true);
+    assert!(!entries.iter().any(|(kind, _)| *kind == OperationKind::Dxf));
+    assert!(entries.iter().any(|(kind, _)| *kind == OperationKind::Pdf));
+    assert!(
+        entries
+            .iter()
+            .any(|(kind, _)| *kind == OperationKind::Print)
+    );
+    let mut entries = drawing_entries;
+    drop_plan_dxf_entry(&mut entries, false);
+    assert!(entries.iter().any(|(kind, _)| *kind == OperationKind::Dxf));
+}
+
+/// A plan card keeps its left hierarchy dot (where the parent wire lands)
+/// and its purple operations connector, but paints no dot on its right
+/// side: a plan cannot have children.
+#[gpui_kit::test]
+fn plan_node_paints_no_right_side_dot(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let plan = store
+        .add_node_with_ports(
+            Node::new(
+                "plan",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::Plan {
+                    path: PathBuf::from("piece.SLDDRW"),
+                },
+            )
+            .with_fixed_size(CanvasSize::new(SOLIDWORKS_NODE_WIDTH, SOLIDWORKS_NODE_HEIGHT)),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured_rects
+            .borrow_mut()
+            .insert(ctx.item.id, ctx.item.screen_rect());
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(1200.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("plan-dots", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rects = rects.borrow().clone();
+
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        // A small painted dot of `color` inside the given rect; `side` -1
+        // restricts to the left edge, 1 to the right edge, 0 to anywhere.
+        let dot_near = |x: f32, y: f32, w: f32, h: f32, color: gpui::Hsla, side: i32| {
+            quads.iter().any(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= x - 2.0
+                    && center.0 <= x + w + 2.0
+                    && center.1 >= y - 2.0
+                    && center.1 <= y + h + 2.0
+                    && match side {
+                        -1 => center.0 <= x + 20.0,
+                        1 => center.0 >= x + w - 20.0,
+                        _ => true,
+                    }
+                    && quad.background.as_solid() == Some(color)
+            })
+        };
+        let yellow: gpui::Hsla = gpui_kit::rgb(0xF2C94C).into();
+        let purple: gpui::Hsla = gpui_kit::rgb(0xB07AFF).into();
+        let rect = rects.get(&plan).copied().expect("plan rect captured");
+        let (x, y, w, h) = (
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        );
+        assert!(
+            dot_near(x, y, w, h, yellow, -1),
+            "left hierarchy dot missing on the plan card"
+        );
+        assert!(
+            !dot_near(x, y, w, h, yellow, 1),
+            "no yellow dot on the right side of a plan card"
+        );
+        assert!(
+            dot_near(x, y, w, h, purple, 1),
+            "purple operations connector missing on the plan card"
+        );
+    });
+}
+
+/// Plans operation nodes are taller than the other operation nodes: their
+/// green junction dot is painted at mid-height and must clear the title band.
+#[test]
+fn plans_operation_nodes_are_taller() {
+    assert!(operation_node_height(OperationKind::Plans) > OPERATION_NODE_HEIGHT);
+    for kind in [
+        OperationKind::Step,
+        OperationKind::Dxf,
+        OperationKind::Pdf,
+        OperationKind::Print,
+        OperationKind::DxfCreation,
+        OperationKind::FlatListCreation,
+    ] {
+        assert_eq!(operation_node_height(kind), OPERATION_NODE_HEIGHT);
+    }
+}
+
+/// On a Plans operation node created at its (taller) height, the yellow
+/// junction dot is painted fully below the title band.
+#[gpui_kit::test]
+fn plans_operation_node_junction_dot_clears_the_title_band(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut store = CanvasStore::new(Graph::new());
+    let plans = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::Operation {
+                    include_children: false,
+                    label: OperationKind::Plans.label().to_owned(),
+                    source_paths: vec![PathBuf::from("piece.SLDPRT")],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(
+                OPERATION_NODE_WIDTH,
+                operation_node_height(OperationKind::Plans),
+            )),
+            operation_ports_for_kind(NodeId::new(), OperationKind::Plans),
+        )
+        .unwrap();
+
+    let store = cx.new(|_| store);
+    let rects = Rc::new(RefCell::new(HashMap::new()));
+    let captured_rects = rects.clone();
+    let renderer = jellyflow_gpui_kit::node_renderer_mut(move |store, ctx, window, cx| {
+        captured_rects
+            .borrow_mut()
+            .insert(ctx.item.id, ctx.item.screen_rect());
+        create_node_renderer(None)(store, ctx, window, cx)
+    });
+    let window = cx.open_window(
+        gpui_kit::size(gpui_kit::px(1200.0), gpui_kit::px(700.0)),
+        move |_, cx| {
+            jellyflow_gpui_kit::FlowCanvas::new("plans-height", store.clone(), renderer, cx)
+                .with_appearance(canvas_appearance())
+        },
+    );
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+    let rects = rects.borrow().clone();
+
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        let rect = rects.get(&plans).copied().expect("plans rect captured");
+        // The title band: the purple header quad near the top of the card.
+        let band_bottom = quads
+            .iter()
+            .filter_map(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                (quad.background.as_solid() == Some(gpui_kit::rgb(0x58347E).into())
+                    && bounds.origin.x >= rect.origin.x
+                    && bounds.origin.y >= rect.origin.y
+                    && bounds.origin.y < rect.origin.y + 40.0
+                    && bounds.size.width > rect.size.width - 20.0
+                    && bounds.size.height > 8.0
+                    && bounds.size.height < 40.0)
+                    .then_some(bounds.origin.y + bounds.size.height)
+            })
+            .next()
+            .expect("title band painted");
+        // The yellow junction dot on the right side of the card.
+        let dot = quads
+            .iter()
+            .filter_map(|quad| {
+                let bounds = painted_quad_bounds(quad, scale);
+                let center = bounds_center(&bounds);
+                (quad.background.as_solid() == Some(gpui_kit::rgb(0xF2C94C).into())
+                    && bounds.size.width >= 5.0
+                    && bounds.size.width <= 16.0
+                    && bounds.size.height >= 5.0
+                    && bounds.size.height <= 16.0
+                    && center.0 >= rect.origin.x + rect.size.width - 20.0
+                    && center.1 >= rect.origin.y
+                    && center.1 <= rect.origin.y + rect.size.height)
+                    .then_some(bounds)
+            })
+            .next()
+            .expect("yellow junction dot painted");
+        assert!(
+            dot.origin.y > band_bottom + 4.0,
+            "junction dot top {} must clear the title band bottom {band_bottom}",
+            dot.origin.y
+        );
     });
 }
 
@@ -4786,7 +5555,26 @@ fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppC
     let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
     ui.refresh().unwrap();
 
-    // Off by default, in the editor flag and in the canvas profile.
+    // On by default, in the editor flag and in the canvas profile.
+    ui.read(|cx| {
+        assert!(editor.read(cx).move_children_with_parent);
+        assert!(
+            editor
+                .read(cx)
+                .canvas
+                .read(cx)
+                .profile()
+                .gestures
+                .carry_branch_subtree
+        );
+    });
+
+    // Toggling off clears the flag and the profile.
+    ui.update(|window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_move_children_with_parent(window, cx);
+        });
+    });
     ui.read(|cx| {
         assert!(!editor.read(cx).move_children_with_parent);
         assert!(
@@ -4800,7 +5588,7 @@ fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppC
         );
     });
 
-    // Toggling on mirrors the flag into the profile.
+    // Toggling back on restores both.
     ui.update(|window, cx| {
         editor.update(cx, |editor, cx| {
             editor.toggle_move_children_with_parent(window, cx);
@@ -4818,23 +5606,106 @@ fn move_children_checkbox_toggles_the_canvas_profile(cx: &mut gpui_kit::TestAppC
                 .carry_branch_subtree
         );
     });
+}
 
-    // Toggling back off clears it again.
-    ui.update(|window, cx| {
-        editor.update(cx, |editor, cx| {
-            editor.toggle_move_children_with_parent(window, cx);
-        });
+/// Deleting the selected node with the bar's cross clears the hovered
+/// tooltip label: the button is destroyed without its hover-end ever
+/// firing, which used to leave the "Supprimer" tooltip stuck on screen.
+#[gpui_kit::test]
+fn deleting_with_the_cross_clears_the_tooltip(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
     });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let node = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        store.update(cx, |store, _| {
+            store
+                .add_node(Node::new(
+                    "solidworks_input",
+                    CanvasPoint::new(100.0, 100.0),
+                    NodeData::input(PathBuf::from("piece.SLDPRT")),
+                ))
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    // Select the node: the bar floats above it.
+    let center = ui.read(|cx| {
+        editor
+            .read(cx)
+            .canvas
+            .read(cx)
+            .node_screen_bounds(node, cx)
+            .unwrap()
+            .center()
+    });
+    ui.simulate_mouse_down(
+        center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        center,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+
+    // Hover the cross: the tooltip label is recorded.
+    let cross = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|snapshot| snapshot.label() == Some("Supprimer"))
+                .expect("cross button is painted")
+                .bounds()
+                .center()
+        })
+        .unwrap();
+    ui.simulate_mouse_move(cross, None, gpui_kit::Modifiers::default());
+    ui.refresh().unwrap();
     ui.read(|cx| {
-        assert!(!editor.read(cx).move_children_with_parent);
+        assert_eq!(
+            editor.read(cx).hovered_selection_label.as_deref(),
+            Some("Supprimer"),
+            "hovering the cross did not record the tooltip label"
+        );
+    });
+
+    // Click the cross: the node goes away and the tooltip label with it.
+    ui.simulate_mouse_down(
+        cross,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.simulate_mouse_up(
+        cross,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    ui.refresh().unwrap();
+    ui.read(|cx| {
+        assert_eq!(
+            editor.read(cx).hovered_selection_label, None,
+            "the tooltip label stayed stuck after the delete"
+        );
+        let store = editor.read(cx).entity_graph_store.read(cx);
         assert!(
-            !editor
-                .read(cx)
-                .canvas
-                .read(cx)
-                .profile()
-                .gestures
-                .carry_branch_subtree
+            !store.graph().nodes.contains_key(&node),
+            "the node was not deleted"
         );
     });
 }

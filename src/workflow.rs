@@ -62,16 +62,14 @@ pub(crate) fn assembly_node_ports(node: NodeId) -> [Port; 2] {
     ]
 }
 
-/// Ports of a group node: the hierarchy `in`/`out` ports and the orange
-/// operations connector. A group stands for all its members, so it carries
-/// no purple node-only connector.
-pub(crate) fn workflow_ports(node: NodeId) -> [Port; 3] {
-    [
-        Port::new(node, INPUT_PORT_KEY, PortDirection::In).with_side(HandlePosition::Left),
-        Port::new(node, OUTPUT_PORT_KEY, PortDirection::Out).with_side(HandlePosition::Right),
-        Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
-            .with_side(HandlePosition::Right),
-    ]
+/// Ports of a group node: the orange operations connector only. A group
+/// stands for all its members, so it carries no purple node-only connector.
+/// It carries no hierarchy `in`/`out` ports either: membership links through
+/// the node `container` field, not through ports, and a frame cannot parent
+/// branch children.
+pub(crate) fn workflow_ports(node: NodeId) -> [Port; 1] {
+    [Port::new(node, OPERATION_ORANGE_PORT_KEY, PortDirection::Out)
+        .with_side(HandlePosition::Right)]
 }
 
 /// Brings the operations ports of a loaded graph in line with
@@ -108,6 +106,22 @@ pub(crate) fn migrate_operation_ports(graph: &mut Graph<NodeData, (), ()>) {
         if !want_orange {
             if let Some(id) = orange {
                 removals.push((*node_id, id, OPERATION_PORT_KEY));
+            }
+        }
+        // Group frames carry no hierarchy ports: membership links through
+        // the container field, and a frame cannot parent branch children.
+        // Edges anchored there (none in practice) re-anchor to the orange
+        // connector.
+        if matches!(node.data, NodeData::Group { .. }) {
+            for key in [INPUT_PORT_KEY, OUTPUT_PORT_KEY] {
+                if let Some(id) = graph
+                    .ports
+                    .values()
+                    .find(|port| port.node == *node_id && port.key == key)
+                    .map(|port| port.id)
+                {
+                    removals.push((*node_id, id, OPERATION_ORANGE_PORT_KEY));
+                }
             }
         }
     }
@@ -162,6 +176,16 @@ pub(crate) fn operation_ports_for_kind(node: NodeId, kind: OperationKind) -> Vec
     }
 }
 
+/// Height of a newly created operation node, after its kind: Plans
+/// operation nodes are taller so their green junction dot, painted at
+/// mid-height, clears the title band.
+pub(crate) fn operation_node_height(kind: OperationKind) -> f32 {
+    match kind {
+        OperationKind::Plans => PLANS_OPERATION_NODE_HEIGHT,
+        _ => OPERATION_NODE_HEIGHT,
+    }
+}
+
 /// The imported document node shares the part (BOM) nodes' size, so every
 /// node of the graph has the same width and height.
 pub(crate) const SOLIDWORKS_NODE_WIDTH: f32 = BOM_NODE_WIDTH;
@@ -169,6 +193,10 @@ pub(crate) const SOLIDWORKS_NODE_HEIGHT: f32 = BOM_NODE_HEIGHT;
 /// Operation nodes share the part (BOM) nodes' width.
 pub(crate) const OPERATION_NODE_WIDTH: f32 = BOM_NODE_WIDTH;
 pub(crate) const OPERATION_NODE_HEIGHT: f32 = 67.0;
+/// Height of Plans operation nodes: tall enough that their green junction
+/// dot, painted at mid-height, clears the title band (on the 67 px cards
+/// the dot overlapped the band's lower edge).
+pub(crate) const PLANS_OPERATION_NODE_HEIGHT: f32 = 90.0;
 pub(crate) const BOM_NODE_WIDTH: f32 = 220.0;
 /// Node heights were reduced by ~20% (112 -> 90, 84 -> 67); the cards'
 /// vertical padding absorbs the difference so text sizes and text gaps

@@ -1,6 +1,6 @@
 use crate::node_data::{
     NodeData, OperationKind, SolidWorksFileKind, description, operation_colors,
-    operation_orange_colors, part_number,
+    operation_orange_colors, part_number, plan_colors,
 };
 use crate::editor::SwFlowEditor;
 use crate::workflow::{
@@ -113,6 +113,14 @@ pub(crate) fn edge_style(
                 .with_color(color.into())
                 .with_dash(10., 5.0)
                 .with_cap(StrokeCap::Round);
+        }
+        // Branch wires that land on a plan card wear the plan yellow, like
+        // the plan cards' parent-side dot.
+        if matches!(
+            graph.graph().nodes.get(node).map(|node| &node.data),
+            Some(NodeData::Plan { .. })
+        ) {
+            return jellyflow_gpui_kit::EdgeStyle::new().with_color(plan_colors().1.into());
         }
     }
     jellyflow_gpui_kit::EdgeStyle::new()
@@ -583,6 +591,19 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             && graph.graph().nodes.values().any(|candidate| {
                 candidate.branch_parent == Some(ctx.item.id) && !candidate.hidden
             });
+        let is_operation = matches!(&node.data, NodeData::Operation { .. });
+        let is_group = matches!(&node.data, NodeData::Group { .. });
+        // A plan cannot have children: no hierarchy dot on its right side.
+        let is_plan = matches!(&node.data, NodeData::Plan { .. });
+        // Plans operation nodes parent the plan cards the operation attached.
+        let is_plans_operation = matches!(&node.data, NodeData::Operation { label, .. } if
+            OperationKind::from_label(label) == Some(OperationKind::Plans));
+        // Stubs of the plan branch wires wear the plan yellow, like the
+        // wires themselves and the plan cards' parent-side dot.
+        let plan_stub = WireStub {
+            color: plan_colors().1.into(),
+            ..structural_stub
+        };
         let derived_stubs = |side: HandlePosition| {
             let connected = derived_branches
                 && match side {
@@ -596,7 +617,12 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     HandlePosition::Right => has_child_branch,
                     _ => false,
                 };
-            connected.then_some(structural_stub).into_iter().collect::<Vec<_>>()
+            let stub = match side {
+                HandlePosition::Left if is_plan => plan_stub,
+                HandlePosition::Right if is_plans_operation => plan_stub,
+                _ => structural_stub,
+            };
+            connected.then_some(stub).into_iter().collect::<Vec<_>>()
         };
         // Edges are painted below cards. These short foreground segments join
         // the frame-side route to the inset socket without making decorative
@@ -703,8 +729,8 @@ pub(crate) fn create_node_renderer_with_derived_branches(
         let orange_dot = rgb(0xE67E22);
         // Hierarchy-side dots use the node category's accent. File nodes carry
         // no in/out ports, so these dots are pure decoration and dragging them
-        // moves the node instead of starting a wire; group nodes still own the
-        // ports and record their bounds for hit-testing.
+        // moves the node instead of starting a wire. Group frames and plan
+        // nodes paint no hierarchy dots at all (see the handles below).
         let hierarchy_handle = |port: Option<PortId>, side: HandlePosition| match port {
             Some(port) => port_handle(port, side, 0.5, accent_color),
             None => {
@@ -725,11 +751,6 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     ))
             }
         };
-        let is_operation = matches!(&node.data, NodeData::Operation { .. });
-        let is_group = matches!(&node.data, NodeData::Group { .. });
-        // Plans operation nodes parent the plan cards the operation attached.
-        let is_plans_operation = matches!(&node.data, NodeData::Operation { label, .. } if
-            OperationKind::from_label(label) == Some(OperationKind::Plans));
         let handles = if is_operation {
             // Operation nodes carry a single purple input connector on the
             // left side, below the title band.
@@ -742,9 +763,9 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                     port_handle(port, HandlePosition::Left, OPERATION_INPUT_RATIO, accent_color)
                 }))
                 // Plans operation nodes parent the attached plan cards: a
-                // green junction dot at the right side center — the hierarchy
-                // links' green, like the assembly nodes' connector — where
-                // the children's branch wires land.
+                // yellow junction dot at the right side center — the plan
+                // accent, like the plan cards' parent-side dot — where the
+                // children's branch wires land.
                 .children(is_plans_operation.then(|| {
                     let stubs = derived_stubs(HandlePosition::Right);
                     div()
@@ -756,14 +777,14 @@ pub(crate) fn create_node_renderer_with_derived_branches(
                         .child(dot(
                             HandlePosition::Right,
                             0.5,
-                            SolidWorksFileKind::Assembly.colors().1,
+                            plan_colors().1,
                             port_size,
                             rgb(0x10141C),
                             1.0,
                         ))
                 }))
                 // The orange operations connector of a Plans node, below the
-                // green dot: grouped operations on all the children.
+                // yellow dot: grouped operations on all the children.
                 .children(orange_operation_port.map(|port| {
                     port_handle(
                         port,
@@ -776,8 +797,14 @@ pub(crate) fn create_node_renderer_with_derived_branches(
             div()
                 .absolute()
                 .inset_0()
-                .child(hierarchy_handle(input_port, HandlePosition::Left))
-                .child(hierarchy_handle(output_port, HandlePosition::Right))
+                // Groups carry no hierarchy dots at all — only their orange
+                // connector below; plans keep only the left dot, where the
+                // parent wire lands (a plan cannot have children).
+                .children((!is_group).then(|| hierarchy_handle(input_port, HandlePosition::Left)))
+                .children(
+                    (!is_group && !is_plan)
+                        .then(|| hierarchy_handle(output_port, HandlePosition::Right)),
+                )
                 // Dedicated purple operations connector, below the centered
                 // hierarchy-side dot. Its outgoing wire keeps its old style.
                 .children(operation_port.map(|port| {

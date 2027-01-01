@@ -7,7 +7,7 @@ use jellyflow::*;
 use std::collections::HashMap;
 
 #[derive(Clone)]
-struct BomLayoutNode {
+pub(crate) struct BomLayoutNode {
     component: sw_file_direct_acces::Component,
     quantity: u32,
     depth: usize,
@@ -159,18 +159,16 @@ fn component_to_node_data(
     }
 }
 
-pub(crate) fn add_bom_nodes(
-    store: &mut CanvasStore,
-    assembly_node: NodeId,
+/// Compute the BOM layout of `assembly` at `origin`, shifted down as a
+/// block until it clears `obstacles`: importing a file while another one is
+/// open must not drop the new children on top of the existing cluster.
+pub(crate) fn plan_bom_layout(
     assembly: sw_file_direct_acces::Assembly,
     origin: CanvasPoint,
-) -> Result<(), StoreError> {
+    obstacles: &[(f32, f32, f32, f32)],
+) -> Vec<BomLayoutNode> {
     let mut layout = layout_bom(assembly.components, origin);
-    // Shift the whole layout down until it clears every node already in
-    // the store: importing a file while another one is open must not drop
-    // the new children on top of the existing cluster.
     if !layout.is_empty() {
-        let obstacles = collision_obstacles(store);
         let min_x = layout.iter().fold(f32::INFINITY, |acc, node| acc.min(node.x));
         let min_y = layout.iter().fold(f32::INFINITY, |acc, node| acc.min(node.y));
         let max_x = layout
@@ -181,40 +179,65 @@ pub(crate) fn add_bom_nodes(
             .fold(f32::NEG_INFINITY, |acc, node| acc.max(node.y + BOM_NODE_HEIGHT));
         let shift = downward_shift_to_clear(
             (min_x, min_y, max_x - min_x, max_y - min_y),
-            &obstacles,
+            obstacles,
             BOM_VERTICAL_GAP,
         );
         for node in &mut layout {
             node.y += shift;
         }
     }
+    layout
+}
+
+/// Add a planned layout under `assembly_node` inside an existing
+/// transaction, so a caller can combine it with other changes in a single
+/// undo step. Returns the created node ids in layout order.
+pub(crate) fn add_bom_layout(
+    transaction: &mut GraphTransaction<'_, NodeData, (), ()>,
+    assembly_node: NodeId,
+    layout: &[BomLayoutNode],
+) -> Result<Vec<NodeId>, StoreError> {
+    let mut node_ids = Vec::with_capacity(layout.len());
+    for item in layout {
+        let parent = item
+            .parent_index
+            .map(|index| node_ids[index])
+            .unwrap_or(assembly_node);
+        let node = Node::new(
+            "bom_component",
+            CanvasPoint {
+                x: item.x,
+                y: item.y,
+            },
+            component_to_node_data(item.component.clone(), item.quantity),
+        )
+        .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
+        .with_branch_parent(parent, item.sibling_order)
+        .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
+        // Assemblies carry both operations connectors, parts the purple one.
+        let ports = if item.component.is_assembly {
+            assembly_node_ports(NodeId::new()).to_vec()
+        } else {
+            file_node_ports(NodeId::new()).to_vec()
+        };
+        let node_id = transaction.add_node_with_ports(node, ports)?;
+        node_ids.push(node_id);
+    }
+    Ok(node_ids)
+}
+
+/// Add the BOM children of `assembly` under `assembly_node`: plan the layout
+/// clear of the nodes already in the store, then add it in one transaction.
+pub(crate) fn add_bom_nodes(
+    store: &mut CanvasStore,
+    assembly_node: NodeId,
+    assembly: sw_file_direct_acces::Assembly,
+    origin: CanvasPoint,
+) -> Result<(), StoreError> {
+    let obstacles = collision_obstacles(store);
+    let layout = plan_bom_layout(assembly, origin, &obstacles);
     store.transaction(|transaction| {
-        let mut node_ids = Vec::with_capacity(layout.len());
-        for item in &layout {
-            let parent = item
-                .parent_index
-                .map(|index| node_ids[index])
-                .unwrap_or(assembly_node);
-            let node = Node::new(
-                "bom_component",
-                CanvasPoint {
-                    x: item.x,
-                    y: item.y,
-                },
-                component_to_node_data(item.component.clone(), item.quantity),
-            )
-            .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT))
-            .with_branch_parent(parent, item.sibling_order)
-            .with_branch_connector(BranchConnectorStyle::new().with_route(EdgeRoute::fork_spine()));
-            // Assemblies carry both operations connectors, parts the purple one.
-            let ports = if item.component.is_assembly {
-                assembly_node_ports(NodeId::new()).to_vec()
-            } else {
-                file_node_ports(NodeId::new()).to_vec()
-            };
-            let node_id = transaction.add_node_with_ports(node, ports)?;
-            node_ids.push(node_id);
-        }
+        add_bom_layout(transaction, assembly_node, &layout)?;
         Ok(())
     })
 }

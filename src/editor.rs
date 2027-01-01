@@ -1,4 +1,4 @@
-use crate::bom::add_bom_nodes;
+use crate::bom::{add_bom_layout, add_bom_nodes, plan_bom_layout};
 use crate::flatlist::{collect_flat_part_rows_from, write_flat_parts_excel};
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
@@ -12,10 +12,10 @@ use crate::renderer::{
 use crate::workflow::{
     assembly_node_ports, branch_lineage, collision_obstacles, downward_shift_to_clear,
     file_node_ports, free_import_position, is_operation_port_key, migrate_operation_ports,
-    operation_ports_for_kind, operation_scope, sheet_metal_paths_under, sync_group_memberships,
-    workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore,
-    INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH, OPERATION_ORANGE_PORT_KEY,
-    SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
+    node_collision_rect, operation_node_height, operation_ports_for_kind, operation_scope,
+    sheet_metal_paths_under, sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP,
+    BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_WIDTH,
+    OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::TestSupportExt as _;
@@ -99,6 +99,24 @@ pub(crate) fn operation_source_paths(
     paths
 }
 
+/// Case- and separator-insensitive key of a document path: used to match a
+/// reloaded node to the old node a wire was anchored on.
+fn normalized_path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Drop the DXF entry from the operation menu of a plan node source: a
+/// drawing has no flat pattern to export, so the entry would only lead to
+/// an empty-result dialog.
+pub(crate) fn drop_plan_dxf_entry(
+    entries: &mut Vec<(OperationKind, &'static str)>,
+    source_is_plan: bool,
+) {
+    if source_is_plan {
+        entries.retain(|(kind, _)| *kind != OperationKind::Dxf);
+    }
+}
+
 /// Menu entries that belong to the orange connector (source node + all
 /// children) only, never to the purple node-only one: the multi-DXF export
 /// of an assembly — always offered there even when the intersection with
@@ -168,6 +186,7 @@ struct LoadGraph;
 enum SelectionBarAction {
     Properties,
     Open,
+    ReloadChildren,
     ToggleFold,
     Group,
     Delete,
@@ -185,9 +204,9 @@ pub(crate) struct SwFlowEditor {
     pub(crate) canvas: Entity<FlowCanvas<CanvasStore>>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) search_hits: usize,
-    /// Top-strip checkbox: when enabled, dragging a node carries its whole
-    /// branch subtree (children, grandchildren…). Mirrored into the canvas
-    /// profile's `gestures.carry_branch_subtree`.
+    /// Top-strip checkbox (on by default): when enabled, dragging a node
+    /// carries its whole branch subtree (children, grandchildren…). Mirrored
+    /// into the canvas profile's `gestures.carry_branch_subtree`.
     pub(crate) move_children_with_parent: bool,
     /// Label of the selection bar button currently hovered, if any: the
     /// editor renders its tooltip near the cursor. The tooltip cannot live
@@ -366,10 +385,10 @@ impl SwFlowEditor {
         // Pan the canvas with the right mouse button instead of the middle
         // one (the workflow preset defaults to PanButtons::Middle).
         canvas_profile.bindings.pan_button = PanButtons::Right;
-        // Dragging a parent carries its whole branch subtree only when the
-        // top-strip checkbox enables it (off by default); the checkbox
-        // updates the profile at runtime through set_profile.
-        canvas_profile.gestures.carry_branch_subtree = false;
+        // Dragging a parent carries its whole branch subtree by default (the
+        // top-strip checkbox can turn it off); the checkbox updates the
+        // profile at runtime through set_profile.
+        canvas_profile.gestures.carry_branch_subtree = true;
 
         canvas_profile.connection.show_node_connect_handles = false;
         canvas_profile.connection.node_connect_handle_sides =
@@ -430,6 +449,11 @@ impl SwFlowEditor {
                             canvas.set_selection(cleaned, cx);
                         });
                     }
+                    // The bar is rebuilt on every selection change: the hovered
+                    // button may have been destroyed (deleted node, moved
+                    // frame) without its hover-end ever firing, which would
+                    // leave its tooltip stuck on screen.
+                    this.hovered_selection_label = None;
                 }
                 // A committed canvas change (drag, resize…) may have moved
                 // nodes in or out of group frames: recompute membership and
@@ -476,7 +500,7 @@ impl SwFlowEditor {
             canvas,
             search_input,
             search_hits: 0,
-            move_children_with_parent: false,
+            move_children_with_parent: true,
             hovered_selection_label: None,
             operation_stages: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -558,6 +582,193 @@ impl SwFlowEditor {
             .detach();
     }
 
+    /// Selection bar "Recharger les enfants": re-read the assembly file of
+    /// the selected node and rebuild its children from disk. The read runs
+    /// on a worker thread; a failure opens a dialog and leaves the current
+    /// children untouched.
+    fn reload_children(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let path = {
+            let store = self.entity_graph_store.read(cx);
+            store
+                .graph()
+                .nodes
+                .get(&node)
+                .and_then(|node| node.data.reloadable_assembly_path().map(Path::to_path_buf))
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let display_path = path.display().to_string();
+        let host = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        sw_file_direct_acces::assembly_from_path(&path)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| match result {
+                        Ok(assembly) => this.apply_reload(node, assembly, window, cx),
+                        Err(error) => show_message_dialog(
+                            window,
+                            cx,
+                            "Rechargement impossible",
+                            vec![format!("Impossible de relire {display_path} : {error}")],
+                        ),
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Rebuild the children of `node` from a freshly read assembly: delete
+    /// the old branch subtree, add the new BOM layout where the old children
+    /// were, and re-attach the operation wires that were anchored in the old
+    /// subtree to the reloaded node carrying the same document path.
+    /// Operation nodes and group frames are not branch children, so they
+    /// survive; group memberships are re-derived geometrically afterwards.
+    /// The delete, the additions and the re-attached wires land in one
+    /// transaction: one undo step restores the previous children.
+    pub(crate) fn apply_reload(
+        &mut self,
+        node: NodeId,
+        assembly: sw_file_direct_acces::Assembly,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = self.entity_graph_store.update(cx, |store, cx| {
+            let graph = store.graph();
+            let Some(target) = graph.nodes.get(&node) else {
+                return Ok(());
+            };
+            // Same relative origin as the original import: the reloaded
+            // children land where the old ones were.
+            let origin = CanvasPoint::new(
+                target.pos.x + BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP,
+                target.pos.y,
+            );
+            // The old children only: the node itself survives the reload.
+            let old_subtree: Vec<NodeId> = branch_lineage(graph, node)
+                .into_iter()
+                .filter(|id| *id != node)
+                .collect();
+            if old_subtree.is_empty() {
+                return Ok(());
+            }
+            // Operation wires anchored in the old subtree, to re-attach to
+            // the reloaded node carrying the same document path. Every wire
+            // this app creates is a Flow wire to an operation node.
+            let mut rewires: Vec<(NodeId, String, String)> = Vec::new();
+            for edge in graph.edges.values() {
+                if !old_subtree.contains(&edge.source) {
+                    continue;
+                }
+                let Some(source) = graph.nodes.get(&edge.source) else {
+                    continue;
+                };
+                let Some(path) = source.data.openable_file_path() else {
+                    continue;
+                };
+                let EdgeAnchor::Port(port_id) = &edge.source_anchor else {
+                    continue;
+                };
+                let Some(port) = graph.ports.get(port_id) else {
+                    continue;
+                };
+                rewires.push((edge.target, normalized_path_key(path), port.key.clone()));
+            }
+            // Obstacles exclude the old subtree and the group frames: the
+            // reloaded children land exactly where the old ones were,
+            // including inside the frames that encompassed them.
+            let obstacles: Vec<(f32, f32, f32, f32)> = graph
+                .nodes
+                .values()
+                .filter(|candidate| {
+                    !old_subtree.contains(&candidate.id)
+                        && !matches!(candidate.data, NodeData::Group { .. })
+                })
+                .filter_map(node_collision_rect)
+                .collect();
+            let layout = plan_bom_layout(assembly, origin, &obstacles);
+            let result = store.transaction(|transaction| {
+                let _ = transaction.delete(
+                    old_subtree.iter().copied(),
+                    std::iter::empty::<EdgeId>(),
+                );
+                add_bom_layout(transaction, node, &layout)?;
+                // Re-attach the recorded wires to the reloaded equivalents.
+                let edges: Vec<Edge<()>> = {
+                    let graph = transaction.graph();
+                    let new_subtree: Vec<NodeId> = branch_lineage(graph, node)
+                        .into_iter()
+                        .filter(|id| *id != node)
+                        .collect();
+                    let mut edges = Vec::new();
+                    for (target, path, port_key) in &rewires {
+                        let new_source = new_subtree.iter().find(|id| {
+                            graph
+                                .nodes
+                                .get(*id)
+                                .and_then(|candidate| candidate.data.openable_file_path())
+                                .is_some_and(|candidate_path| {
+                                    normalized_path_key(candidate_path) == *path
+                                })
+                        });
+                        let Some(new_source) = new_source else {
+                            continue;
+                        };
+                        let source_port = graph
+                            .ports
+                            .values()
+                            .find(|port| port.node == *new_source && port.key == *port_key)
+                            .or_else(|| {
+                                graph.ports.values().find(|port| {
+                                    port.node == *new_source && port.key == OPERATION_PORT_KEY
+                                })
+                            })
+                            .map(|port| port.id);
+                        let target_port = graph
+                            .ports
+                            .values()
+                            .find(|port| port.node == *target && port.key == INPUT_PORT_KEY)
+                            .map(|port| port.id);
+                        let (Some(source_port), Some(target_port)) = (source_port, target_port)
+                        else {
+                            continue;
+                        };
+                        edges.push(
+                            Edge::between_ports(*new_source, source_port, *target, target_port)
+                                .with_kind(EdgeKind::Flow),
+                        );
+                    }
+                    edges
+                };
+                for edge in edges {
+                    transaction.add_edge(edge)?;
+                }
+                Ok(())
+            });
+            if result.is_ok() {
+                // App-driven mutation: re-derive group memberships and
+                // titles geometrically, like the import and delete paths.
+                sync_group_memberships(store);
+            }
+            cx.notify();
+            cx.refresh_windows();
+            result
+        });
+        if let Err(error) = result {
+            eprintln!("Impossible de recharger les enfants : {error}");
+        }
+        // Keep keystrokes (Ctrl+Z included) dispatched to the canvas, like
+        // the delete path.
+        let focus = self.canvas.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     fn delete_nodes(
         &mut self,
         nodes: &[NodeId],
@@ -565,6 +776,9 @@ impl SwFlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The bar (and its hovered button) is destroyed with the selection:
+        // drop the tooltip label now — its hover-end will never fire.
+        self.hovered_selection_label = None;
         let result = self.entity_graph_store.update(cx, |store, cx| {
             // The whole branch lineage of every selected node goes in a
             // single change: one undo step restores the entire subtrees,
@@ -638,6 +852,9 @@ impl SwFlowEditor {
         if nodes.len() < 2 {
             return;
         }
+        // The bar moves to the new frame: the hovered button is destroyed
+        // without its hover-end firing — drop the tooltip label now.
+        self.hovered_selection_label = None;
         let (frame, mut source_paths) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
@@ -790,7 +1007,7 @@ impl SwFlowEditor {
         // orange connector covers its children only (see
         // operation_source_paths), so the orange-only menu extras — built for
         // file sources — do not apply there.
-        let (source_paths, include_children, source_is_assembly, source_is_operation) = {
+        let (source_paths, include_children, source_is_assembly, source_is_operation, source_is_plan) = {
             let store = self.entity_graph_store.read(cx);
             let graph = store.graph();
             let include_children = graph
@@ -805,11 +1022,16 @@ impl SwFlowEditor {
                 .nodes
                 .get(&drop.from.node)
                 .is_some_and(|node| matches!(node.data, NodeData::Operation { .. }));
+            let source_is_plan = graph
+                .nodes
+                .get(&drop.from.node)
+                .is_some_and(|node| matches!(node.data, NodeData::Plan { .. }));
             (
                 operation_source_paths(graph, drop.from.node, include_children),
                 include_children,
                 source_is_assembly,
                 source_is_operation,
+                source_is_plan,
             )
         };
         if source_paths.is_empty() {
@@ -879,6 +1101,9 @@ impl SwFlowEditor {
             }
             entries
         };
+        // A plan node offers no DXF entry: a drawing has no flat pattern to
+        // export, so the entry would only lead to an empty-result dialog.
+        drop_plan_dxf_entry(&mut entries, source_is_plan);
         // Entries that belong to the orange connector (source node +
         // children) only, never to the purple node-only one. An operation
         // node's orange connector targets its children, so the file-source
@@ -935,7 +1160,10 @@ impl SwFlowEditor {
                         include_children: action.include_children,
                     },
                 )
-                .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT));
+                .with_fixed_size(CanvasSize::new(
+                    OPERATION_NODE_WIDTH,
+                    operation_node_height(action.operation),
+                ));
                 let target = transaction.add_node_with_ports(
                     node,
                     operation_ports_for_kind(NodeId::new(), action.operation),
@@ -1952,6 +2180,13 @@ fn selection_bar(
             .nodes
             .values()
             .any(|node| node.branch_parent == Some(nodes[0]));
+    // The reload action re-reads an assembly file and rebuilds its children:
+    // a single assembly node (file node or BOM sub-assembly) that has children.
+    let reloadable = has_children
+        && graph
+            .nodes
+            .get(&nodes[0])
+            .is_some_and(|node| node.data.reloadable_assembly_path().is_some());
     // The fold item names the action it performs: "Pliage" while the branch
     // is open, "Dépliage" once it is folded.
     let folded = single && host.upgrade().is_some_and(|editor| {
@@ -1974,7 +2209,8 @@ fn selection_bar(
     // emoji despite the text variation selector); the play triangle U+25B6
     // keeps the text variation selector (U+FE0E) for the same reason. The
     // open icon U+2934 (arrow curving up and right) has no emoji
-    // presentation either.
+    // presentation either, and neither has the reload icon U+27F3 (gapped
+    // circle arrow).
     // Accessibility names stay unchanged for tests and screen readers.
     // The open action targets a single file node (part, assembly, drawing,
     // attached plan) with a real document path.
@@ -1983,7 +2219,7 @@ fn selection_bar(
             .nodes
             .get(&nodes[0])
             .is_some_and(|node| node.data.openable_file_path().is_some());
-    let items: [(&str, &str, &str, bool, SelectionBarAction); 5] = [
+    let items: [(&str, &str, &str, bool, SelectionBarAction); 6] = [
         (
             "properties",
             "\u{2630}",
@@ -1997,6 +2233,13 @@ fn selection_bar(
             "Ouvrir",
             openable,
             SelectionBarAction::Open,
+        ),
+        (
+            "reload",
+            "\u{27F3}",
+            "Recharger les enfants",
+            reloadable,
+            SelectionBarAction::ReloadChildren,
         ),
         (
             "fold",
@@ -2081,6 +2324,11 @@ fn selection_bar(
                         SelectionBarAction::Open => {
                             if let [node] = nodes.as_slice() {
                                 this.open_file_in_solidworks(*node, window, cx);
+                            }
+                        }
+                        SelectionBarAction::ReloadChildren => {
+                            if let [node] = nodes.as_slice() {
+                                this.reload_children(*node, window, cx);
                             }
                         }
                         SelectionBarAction::ToggleFold => {

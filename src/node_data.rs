@@ -65,6 +65,13 @@ pub(crate) fn operation_orange_colors() -> (Rgba, Rgba) {
     (rgb(0x7A3E12), rgb(0xE67E22))
 }
 
+/// Amber header and yellow accent shared by plan cards, the junction dot of
+/// the Plans operation node and the branch wires that link the operation to
+/// its plans.
+pub(crate) fn plan_colors() -> (Rgba, Rgba) {
+    (rgb(0x7A5C10), rgb(0xF2C94C))
+}
+
 pub(crate) type CustomProperties = std::collections::BTreeMap<String, Option<String>>;
 
 impl NodeData {
@@ -136,9 +143,7 @@ impl NodeData {
                 }
             }
             Self::Group { .. } => (rgb(0x2C384C), rgb(0x6886B0)),
-            // Dark amber band and yellow accent: the plan cards read as
-            // yellow while keeping the white header text readable.
-            Self::Plan { .. } => (rgb(0x7A5C10), rgb(0xF2C94C)),
+            Self::Plan { .. } => plan_colors(),
         }
     }
 
@@ -169,6 +174,25 @@ impl NodeData {
         match self {
             Self::SolidWorksInput { path, .. } | Self::Plan { path } => Some(path.as_path()),
             Self::BomComponent {
+                file_path: Some(path),
+                ..
+            } => Some(Path::new(path)),
+            _ => None,
+        }
+    }
+
+    /// Assembly file path this node can reload its children from: an
+    /// assembly file node or a BOM sub-assembly with a resolved document
+    /// path. Everything else has no reloadable children.
+    pub(crate) fn reloadable_assembly_path(&self) -> Option<&Path> {
+        match self {
+            Self::SolidWorksInput {
+                path,
+                file_kind: SolidWorksFileKind::Assembly,
+                ..
+            } => Some(path.as_path()),
+            Self::BomComponent {
+                is_assembly: true,
                 file_path: Some(path),
                 ..
             } => Some(Path::new(path)),
