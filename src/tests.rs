@@ -1,7 +1,8 @@
 use crate::bom::add_bom_nodes;
 use crate::editor::{
     SOLIDWORKS_DOCUMENT_EXTENSIONS, SwFlowEditor, drop_plan_dxf_entry, format_measure,
-    operation_source_paths, orange_connector_entries, search_nodes, show_message_dialog,
+    normalized_path_key, operation_source_paths, orange_connector_entries, refresh_child_assemblies,
+    search_nodes, show_message_dialog,
 };
 use crate::flatlist::{
     DxfQuantityRow, FlatPartRow, MissingPlanRow, collect_flat_part_rows_from,
@@ -90,6 +91,20 @@ fn instance(
         sheet_metal: Default::default(),
         transform: None,
         children,
+    }
+}
+
+/// Assembly fabrication for the deep-refresh tests.
+fn assembly(
+    name: &str,
+    components: Vec<sw_file_direct_acces::Component>,
+) -> sw_file_direct_acces::Assembly {
+    sw_file_direct_acces::Assembly {
+        name: name.to_owned(),
+        configuration: "Default".to_owned(),
+        configurations: vec!["Default".to_owned()],
+        properties: CustomProperties::new(),
+        components,
     }
 }
 
@@ -5033,6 +5048,164 @@ fn apply_reload_keeps_group_frames_and_memberships(cx: &mut gpui_kit::TestAppCon
     });
 }
 
+/// Reloading a sub-assembly directly keeps the global layout invariant: the
+/// BomComponent parent stays centered on its direct children, so reloading
+/// unchanged content moves nothing. The reload used to top-align the new
+/// children on the parent's y, making the whole subtree jump down by half
+/// its span and leaving the parent top-aligned instead of centered.
+#[gpui_kit::test]
+fn apply_reload_on_subassembly_keeps_the_parent_centered(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+    ui.refresh().unwrap();
+
+    // Root -> [Part1, Sub -> [Sub1, Sub2]].
+    let root_assembly = || {
+        assembly(
+            "Root",
+            vec![
+                component("Part1", "part1@Root", false, vec![]),
+                component(
+                    "Sub",
+                    "sub@Root",
+                    true,
+                    vec![
+                        component("Sub1", "sub1@Sub", false, vec![]),
+                        component("Sub2", "sub2@Sub", false, vec![]),
+                    ],
+                ),
+            ],
+        )
+    };
+    let sub_assembly = |extra: bool| {
+        let mut children = vec![
+            component("Sub1", "sub1@Sub", false, vec![]),
+            component("Sub2", "sub2@Sub", false, vec![]),
+        ];
+        if extra {
+            children.push(component("Sub3", "sub3@Sub", false, vec![]));
+        }
+        assembly("Sub", children)
+    };
+
+    let (sub_node, before) = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        let root_node = store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "solidworks_input",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::input(PathBuf::from("root.SLDASM")),
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        SOLIDWORKS_NODE_WIDTH,
+                        SOLIDWORKS_NODE_HEIGHT,
+                    )),
+                    assembly_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        });
+        store.update(cx, |store, _| {
+            add_bom_nodes(
+                store,
+                root_node,
+                root_assembly(),
+                CanvasPoint::new(100.0 + BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP, 100.0),
+            )
+            .unwrap();
+        });
+        store.update(cx, |store, _| {
+            let graph = store.graph();
+            let mut positions = HashMap::new();
+            let mut sub_node = None;
+            for node in graph.nodes.values() {
+                if let NodeData::BomComponent { name, .. } = &node.data {
+                    positions.insert(name.clone(), node.pos);
+                    if name == "Sub" {
+                        sub_node = Some(node.id);
+                    }
+                }
+            }
+            (sub_node.expect("Sub node"), positions)
+        })
+    });
+    ui.refresh().unwrap();
+
+    // Reload the sub-assembly directly with unchanged content: nothing moves.
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.apply_reload(sub_node, sub_assembly(false), window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        for node in graph.nodes.values() {
+            if let NodeData::BomComponent { name, .. } = &node.data {
+                assert_eq!(
+                    node.pos, before[name.as_str()],
+                    "node {name} moved on an unchanged reload"
+                );
+            }
+        }
+    });
+
+    // Reload with a gained child: the children move, but the parent stays
+    // centered on its direct children like the global layout does.
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.apply_reload(sub_node, sub_assembly(true), window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+
+    ui.read(|cx| {
+        let store = editor.read(cx).entity_graph_store.read(cx);
+        let graph = store.graph();
+        let sub_pos = graph.nodes.get(&sub_node).unwrap().pos;
+        assert_eq!(sub_pos, before["Sub"], "the reloaded parent itself never moves");
+        let children_y: Vec<f32> = graph
+            .nodes
+            .values()
+            .filter(|node| node.branch_parent == Some(sub_node))
+            .map(|node| node.pos.y)
+            .collect();
+        assert_eq!(children_y.len(), 3, "the gained child is there");
+        let min_y = children_y.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_y = children_y
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(
+            sub_pos.y,
+            (min_y + max_y) / 2.0,
+            "the parent stays centered on its direct children"
+        );
+        // Part1, outside the reloaded subtree, is untouched.
+        let part1 = graph
+            .nodes
+            .values()
+            .find(|node| matches!(&node.data, NodeData::BomComponent { name, .. } if name == "Part1"))
+            .unwrap();
+        assert_eq!(part1.pos, before["Part1"]);
+    });
+}
+
 /// A plan node source offers no DXF entry in the operation menu; other
 /// sources keep their entries untouched.
 #[test]
@@ -6410,6 +6583,203 @@ fn show_after_operation_checkbox_toggles_the_flag(cx: &mut gpui_kit::TestAppCont
     ui.read(|cx| {
         assert!(editor.read(cx).show_after_operation);
     });
+}
+
+/// Deep refresh: a child assembly's snapshot children are replaced by a
+/// fresh read of that sub-assembly's own file, and the recursion continues
+/// into the fresh children. Part components are never re-read.
+#[test]
+fn refresh_child_assemblies_reloads_subassemblies_recursively() {
+    let mut root = assembly(
+        "Root",
+        vec![{
+            let mut a = component(
+                "A",
+                "a@Root",
+                true,
+                vec![component("old-part", "old@A", false, vec![])],
+            );
+            a.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+            a
+        }],
+    );
+
+    let read = |path: &Path| -> Result<sw_file_direct_acces::Assembly, String> {
+        match path.to_string_lossy().as_ref() {
+            r"C:\SW\A.SLDASM" => Ok(assembly(
+                "A",
+                vec![
+                    {
+                        let mut b = component(
+                            "B",
+                            "b@A",
+                            true,
+                            vec![component("b-stale", "bs@B", false, vec![])],
+                        );
+                        b.file_path = Some(r"C:\SW\B.SLDASM".to_owned());
+                        b
+                    },
+                    component("a-part", "a-part@A", false, vec![]),
+                ],
+            )),
+            r"C:\SW\B.SLDASM" => Ok(assembly(
+                "B",
+                vec![component("b-part", "b-part@B", false, vec![])],
+            )),
+            other => Err(format!("no file {other}")),
+        }
+    };
+
+    let mut ancestors = vec![normalized_path_key(Path::new(r"C:\SW\Root.SLDASM"))];
+    refresh_child_assemblies(&mut root.components, &mut ancestors, &read);
+
+    // A's snapshot children are replaced by the fresh read of A.SLDASM.
+    let a = &root.components[0];
+    assert_eq!(a.children.len(), 2);
+    assert_eq!(a.children[0].name, "B");
+    assert_eq!(a.children[1].name, "a-part");
+    // The recursion refreshed B from its own file, not from A's snapshot.
+    let b = &a.children[0];
+    assert_eq!(b.children.len(), 1);
+    assert_eq!(b.children[0].name, "b-part");
+    // Part components are left untouched.
+    assert!(a.children[1].children.is_empty());
+    assert!(b.children[0].children.is_empty());
+}
+
+/// A sub-assembly that references an ancestor file (cycle across files)
+/// keeps its snapshot children instead of recursing forever.
+#[test]
+fn refresh_child_assemblies_cuts_cycles_across_files() {
+    let mut root = assembly(
+        "Root",
+        vec![{
+            let mut a = component("A", "a@Root", true, vec![]);
+            a.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+            a
+        }],
+    );
+
+    let read = |path: &Path| -> Result<sw_file_direct_acces::Assembly, String> {
+        match path.to_string_lossy().as_ref() {
+            r"C:\SW\A.SLDASM" => Ok(assembly(
+                "A",
+                vec![{
+                    let mut b = component("B", "b@A", true, vec![]);
+                    b.file_path = Some(r"C:\SW\B.SLDASM".to_owned());
+                    b
+                }],
+            )),
+            r"C:\SW\B.SLDASM" => Ok(assembly(
+                "B",
+                vec![{
+                    // Points back to A.SLDASM, already on the branch.
+                    let mut a_bis = component(
+                        "A-bis",
+                        "a@B",
+                        true,
+                        vec![component("a2-stale", "a2s@B", false, vec![])],
+                    );
+                    a_bis.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+                    a_bis
+                }],
+            )),
+            other => Err(format!("no file {other}")),
+        }
+    };
+
+    let mut ancestors = vec![normalized_path_key(Path::new(r"C:\SW\Root.SLDASM"))];
+    refresh_child_assemblies(&mut root.components, &mut ancestors, &read);
+
+    // A and B are refreshed; A-bis (back to ancestor A) keeps its snapshot.
+    let a = &root.components[0];
+    assert_eq!(a.children.len(), 1);
+    let b = &a.children[0];
+    assert_eq!(b.name, "B");
+    assert_eq!(b.children.len(), 1);
+    let a_bis = &b.children[0];
+    assert_eq!(a_bis.name, "A-bis");
+    assert_eq!(a_bis.children.len(), 1);
+    assert_eq!(a_bis.children[0].name, "a2-stale");
+}
+
+/// A sub-assembly file that cannot be read keeps its snapshot children.
+#[test]
+fn refresh_child_assemblies_keeps_snapshot_when_read_fails() {
+    let mut root = assembly(
+        "Root",
+        vec![{
+            let mut a = component(
+                "A",
+                "a@Root",
+                true,
+                vec![component("old-part", "old@A", false, vec![])],
+            );
+            a.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+            a
+        }],
+    );
+
+    let read = |_path: &Path| -> Result<sw_file_direct_acces::Assembly, String> {
+        Err("fichier illisible".to_owned())
+    };
+
+    let mut ancestors = vec![normalized_path_key(Path::new(r"C:\SW\Root.SLDASM"))];
+    refresh_child_assemblies(&mut root.components, &mut ancestors, &read);
+
+    let a = &root.components[0];
+    assert_eq!(a.children.len(), 1);
+    assert_eq!(a.children[0].name, "old-part");
+}
+
+/// Two instances of the same sub-assembly file are both refreshed: the
+/// ancestor stack pops between branches, so repeated references are not
+/// mistaken for cycles.
+#[test]
+fn refresh_child_assemblies_refreshes_repeated_references() {
+    let mut root = assembly(
+        "Root",
+        vec![
+            {
+                let mut first = component(
+                    "A-1",
+                    "a1@Root",
+                    true,
+                    vec![component("stale-1", "s1@A", false, vec![])],
+                );
+                first.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+                first
+            },
+            {
+                let mut second = component(
+                    "A-2",
+                    "a2@Root",
+                    true,
+                    vec![component("stale-2", "s2@A", false, vec![])],
+                );
+                second.file_path = Some(r"C:\SW\A.SLDASM".to_owned());
+                second
+            },
+        ],
+    );
+
+    let read = |path: &Path| -> Result<sw_file_direct_acces::Assembly, String> {
+        match path.to_string_lossy().as_ref() {
+            r"C:\SW\A.SLDASM" => Ok(assembly(
+                "A",
+                vec![component("fresh-part", "fp@A", false, vec![])],
+            )),
+            other => Err(format!("no file {other}")),
+        }
+    };
+
+    let mut ancestors = vec![normalized_path_key(Path::new(r"C:\SW\Root.SLDASM"))];
+    refresh_child_assemblies(&mut root.components, &mut ancestors, &read);
+
+    for instance in &root.components {
+        assert_eq!(instance.children.len(), 1);
+        assert_eq!(instance.children[0].name, "fresh-part");
+    }
 }
 
 /// Deleting the selected node with the bar's cross clears the hovered

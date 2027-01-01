@@ -1,4 +1,4 @@
-use crate::bom::{add_bom_layout, add_bom_nodes, plan_bom_layout};
+use crate::bom::{add_bom_layout, add_bom_nodes, plan_bom_layout, plan_bom_layout_centered};
 use crate::flatlist::{
     MissingPlanRow, collect_flat_part_rows_from, collect_missing_plan_candidates_from,
     missing_plan_rows, write_flat_parts_excel, write_missing_plans_excel,
@@ -106,9 +106,67 @@ pub(crate) fn operation_source_paths(
 }
 
 /// Case- and separator-insensitive key of a document path: used to match a
-/// reloaded node to the old node a wire was anchored on.
-fn normalized_path_key(path: &Path) -> String {
+/// reloaded node to the old node a wire was anchored on, and to detect
+/// cycles across assembly files during deep reads.
+pub(crate) fn normalized_path_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Read an assembly file and refresh every child assembly from its own
+/// file, recursively. The instance tree embedded in a parent file is a
+/// snapshot from the parent's last save, so the children of a sub-assembly
+/// can be stale; re-reading each sub-assembly file replaces those snapshot
+/// children with the sub-assembly's current components. Used both for the
+/// initial tree creation and for "Recharger les enfants", so a reload
+/// refreshes every descendant assembly, not just the target's direct
+/// children. Runs on the background executor (blocking file I/O).
+fn read_assembly_deep(path: &Path) -> Result<sw_file_direct_acces::Assembly, String> {
+    let mut assembly =
+        sw_file_direct_acces::assembly_from_path(path).map_err(|error| error.to_string())?;
+    let mut ancestors = vec![normalized_path_key(path)];
+    refresh_child_assemblies(&mut assembly.components, &mut ancestors, &|child_path| {
+        sw_file_direct_acces::assembly_from_path(child_path).map_err(|error| error.to_string())
+    });
+    Ok(assembly)
+}
+
+/// Replace the snapshot children of every child assembly with a fresh read
+/// of that sub-assembly's own file, recursively. `ancestors` holds the
+/// normalized paths of the files on the current branch: a sub-assembly that
+/// references an ancestor is a cycle across files, and its snapshot children
+/// are kept so the recursion stays finite. A sub-assembly file that cannot
+/// be read keeps its snapshot children and is reported on stderr. `read` is
+/// injectable so the recursion is unit-testable without real SolidWorks
+/// files.
+pub(crate) fn refresh_child_assemblies(
+    components: &mut [sw_file_direct_acces::Component],
+    ancestors: &mut Vec<String>,
+    read: &impl Fn(&Path) -> Result<sw_file_direct_acces::Assembly, String>,
+) {
+    for component in components {
+        if !component.is_assembly {
+            continue;
+        }
+        let Some(file_path) = component.file_path.clone() else {
+            continue;
+        };
+        let path = Path::new(&file_path);
+        let key = normalized_path_key(path);
+        if ancestors.contains(&key) {
+            continue;
+        }
+        match read(path) {
+            Ok(child) => {
+                ancestors.push(key);
+                component.children = child.components;
+                refresh_child_assemblies(&mut component.children, ancestors, read);
+                ancestors.pop();
+            }
+            Err(error) => {
+                eprintln!("Impossible de relire le sous-assemblage {file_path} : {error}");
+            }
+        }
+    }
 }
 
 /// Drop the DXF entry from the operation menu of a plan node source: a
@@ -627,8 +685,7 @@ impl SwFlowEditor {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        sw_file_direct_acces::assembly_from_path(&path)
-                            .map_err(|error| error.to_string())
+                        read_assembly_deep(&path)
                     })
                     .await;
                 let _ = cx.update(|window, cx| {
@@ -666,8 +723,12 @@ impl SwFlowEditor {
             let Some(target) = graph.nodes.get(&node) else {
                 return Ok(());
             };
-            // Same relative origin as the original import: the reloaded
-            // children land where the old ones were.
+            // Same horizontal origin as the original import. Vertically the
+            // two node kinds follow their layout invariant: the
+            // SolidWorksInput root is not part of the layout, its children
+            // flow from its own y as at import; a BomComponent parent is
+            // centered on its direct children by the global layout, and the
+            // reload keeps it centered so an unchanged reload moves nothing.
             let origin = CanvasPoint::new(
                 target.pos.x + BOM_NODE_WIDTH + BOM_HORIZONTAL_GAP,
                 target.pos.y,
@@ -714,7 +775,12 @@ impl SwFlowEditor {
                 })
                 .filter_map(node_collision_rect)
                 .collect();
-            let layout = plan_bom_layout(assembly, origin, &obstacles);
+            let layout = match &target.data {
+                NodeData::BomComponent { .. } => {
+                    plan_bom_layout_centered(assembly, origin, target.pos.y, &obstacles)
+                }
+                _ => plan_bom_layout(assembly, origin, &obstacles),
+            };
             let result = store.transaction(|transaction| {
                 let _ = transaction.delete(
                     old_subtree.iter().copied(),
@@ -2282,7 +2348,7 @@ impl SwFlowEditor {
                         Some(SolidWorksFileKind::Assembly) => {
                             let info = sw_file_direct_acces::part_info_from_path(&extraction_path)
                                 .unwrap_or_default();
-                            match sw_file_direct_acces::assembly_from_path(&extraction_path) {
+                            match read_assembly_deep(&extraction_path) {
                                 Ok(assembly) => {
                                     let properties = assembly.properties.clone();
                                     Ok((properties, info.sheet_metal, Some(assembly)))

@@ -241,3 +241,35 @@ pub(crate) fn add_bom_nodes(
         Ok(())
     })
 }
+
+/// Plan a BOM layout vertically centered on `center_y`: the middle of the
+/// direct children (the layout roots) lands on `center_y`. Used when
+/// reloading a BomComponent assembly: the global layout centers every
+/// BomComponent parent on its direct children, unlike the SolidWorksInput
+/// root whose children flow from its own y. Without this, reloading a
+/// sub-assembly directly would top-align the new children on the parent's
+/// y and the whole subtree would jump down by half its span.
+pub(crate) fn plan_bom_layout_centered(
+    assembly: sw_file_direct_acces::Assembly,
+    origin: CanvasPoint,
+    center_y: f32,
+    obstacles: &[(f32, f32, f32, f32)],
+) -> Vec<BomLayoutNode> {
+    // Probe the layout shape at y = 0: every y is linear in the origin, so
+    // the offset of the direct children's middle is exact.
+    let probe = layout_bom(
+        assembly.components.clone(),
+        CanvasPoint::new(origin.x, 0.0),
+    );
+    let mut roots = probe.iter().filter(|node| node.parent_index.is_none());
+    let Some(first) = roots.next() else {
+        return plan_bom_layout(assembly, origin, obstacles);
+    };
+    let last = roots.last().unwrap_or(first);
+    let middle = (first.y + last.y) / 2.0;
+    plan_bom_layout(
+        assembly,
+        CanvasPoint::new(origin.x, center_y - middle),
+        obstacles,
+    )
+}
