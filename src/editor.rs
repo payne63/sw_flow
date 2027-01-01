@@ -17,7 +17,8 @@ use crate::workflow::{
     file_node_ports, free_import_position, is_operation_port_key, migrate_operation_ports,
     node_collision_rect, operation_document_scope, operation_node_height, operation_ports_for_kind,
     operation_scope,
-    sheet_metal_paths_under, sync_group_memberships, workflow_ports, BOM_HORIZONTAL_GAP,
+    sheet_metal_paths_under, sheet_metal_quantity_rows_under, sync_group_memberships,
+    workflow_ports, BOM_HORIZONTAL_GAP,
     BOM_NODE_WIDTH, BOM_VERTICAL_GAP, CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, SOLIDWORKS_NODE_HEIGHT, SOLIDWORKS_NODE_WIDTH,
 };
@@ -1591,9 +1592,13 @@ impl SwFlowEditor {
             return;
         };
         let assembly_path = assembly_path.to_string_lossy().into_owned();
-        let sheet_metal_paths = {
+        let (sheet_metal_paths, quantity_rows) = {
             let store = self.entity_graph_store.read(cx);
-            sheet_metal_paths_under(store.graph(), node)
+            let graph = store.graph();
+            (
+                sheet_metal_paths_under(graph, node),
+                sheet_metal_quantity_rows_under(graph, node),
+            )
         };
         if sheet_metal_paths.is_empty() {
             show_message_dialog(
@@ -1620,9 +1625,14 @@ impl SwFlowEditor {
                 // there, so no COM object ever crosses a thread boundary.
                 // Stage messages cross to the UI through the shared progress.
                 let worker = cx.background_executor().spawn(async move {
-                    let result = run_dxf_creation(&assembly_path, &sheet_metal_paths, |stage| {
-                        worker_progress.lock().unwrap().stage = stage.to_owned();
-                    });
+                    let result = run_dxf_creation(
+                        &assembly_path,
+                        &sheet_metal_paths,
+                        quantity_rows,
+                        |stage| {
+                            worker_progress.lock().unwrap().stage = stage.to_owned();
+                        },
+                    );
                     worker_progress.lock().unwrap().finished = true;
                     result
                 });
@@ -1675,6 +1685,15 @@ impl SwFlowEditor {
                     outcome.exported,
                     outcome.output_directory.display()
                 )];
+                match &outcome.quantity_excel {
+                    Ok(path) => lines.push(format!(
+                        "Récapitulatif des quantités : « {} ».",
+                        path.display()
+                    )),
+                    Err(error) => {
+                        lines.push(format!("Récapitulatif des quantités non écrit : {error}"));
+                    }
+                }
                 if !outcome.failures.is_empty() {
                     lines.push("Échecs :".to_owned());
                     lines.extend(outcome.failures);

@@ -4,14 +4,15 @@ use crate::editor::{
     operation_source_paths, orange_connector_entries, search_nodes, show_message_dialog,
 };
 use crate::flatlist::{
-    FlatPartRow, MissingPlanRow, collect_flat_part_rows_from, collect_missing_plan_candidates_from,
-    missing_plan_rows, write_flat_parts_excel, write_missing_plans_excel,
+    DxfQuantityRow, FlatPartRow, MissingPlanRow, collect_flat_part_rows_from,
+    collect_missing_plan_candidates_from, missing_plan_rows, write_dxf_quantities_excel,
+    write_flat_parts_excel, write_missing_plans_excel,
 };
 use crate::node_data::{
     CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title, operation_colors,
     operation_orange_colors, plan_colors,
 };
-use crate::operations::find_plan_files;
+use crate::operations::{exported_quantity_rows, find_plan_files};
 use crate::persistence::{SavedGraph, load_graph_from_path, save_graph_to_path};
 use crate::renderer::{
     OPERATION_INPUT_RATIO, OPERATION_ORANGE_PORT_RATIO, OPERATION_PORT_RATIO,
@@ -22,7 +23,8 @@ use crate::workflow::{
     assembly_node_ports, branch_lineage, downward_shift_to_clear, file_node_ports,
     free_import_position, migrate_operation_ports, operation_node_height, operation_node_ports,
     operation_ports_for_kind,
-    operation_document_scope, operation_scope, sheet_metal_paths_under, sync_group_memberships,
+    operation_document_scope, operation_scope, sheet_metal_paths_under,
+    sheet_metal_quantity_rows_under, sync_group_memberships,
     workflow_ports, BOM_HORIZONTAL_GAP, BOM_NODE_HEIGHT, BOM_NODE_WIDTH, BOM_VERTICAL_GAP,
     CanvasStore, INPUT_PORT_KEY, OPERATION_NODE_HEIGHT, OPERATION_NODE_WIDTH,
     OPERATION_ORANGE_PORT_KEY, OPERATION_PORT_KEY, OUTPUT_PORT_KEY, SOLIDWORKS_NODE_HEIGHT,
@@ -5545,6 +5547,254 @@ fn operation_document_scope_walks_past_operation_nodes() {
     assert_eq!(operation_document_scope(store.graph(), missing), vec![a, p]);
     // A node with no incoming wire has no document scope.
     assert!(operation_document_scope(store.graph(), p).is_empty());
+}
+
+/// Add an operation node wired from `source`'s purple operations port.
+fn wired_operation(store: &mut CanvasStore, source: NodeId, label: &str) -> NodeId {
+    let operation = store
+        .add_node_with_ports(
+            Node::new(
+                "operation",
+                CanvasPoint::new(900.0, 100.0),
+                NodeData::Operation {
+                    include_children: false,
+                    label: label.to_owned(),
+                    source_paths: vec![],
+                },
+            )
+            .with_fixed_size(CanvasSize::new(OPERATION_NODE_WIDTH, OPERATION_NODE_HEIGHT)),
+            operation_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let source_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == source && port.key == OPERATION_PORT_KEY)
+        .unwrap()
+        .id;
+    let target_port = store
+        .graph()
+        .ports
+        .values()
+        .find(|port| port.node == operation && port.key == INPUT_PORT_KEY)
+        .unwrap()
+        .id;
+    store
+        .transaction(|transaction| {
+            transaction.add_edge(
+                Edge::between_ports(source, source_port, operation, target_port)
+                    .with_kind(EdgeKind::Flow),
+            )
+        })
+        .unwrap();
+    operation
+}
+
+#[test]
+fn sheet_metal_quantity_rows_sum_quantities_per_unique_part() {
+    let mut store = CanvasStore::new(Graph::new());
+    let assembly_node = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::input(PathBuf::from("root.SLDASM")),
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let bom = |name: &str,
+               file_path: &str,
+               quantity: u32,
+               reference: &str,
+               is_assembly: bool,
+               is_sheet_metal: bool| {
+        let mut properties = CustomProperties::new();
+        properties.insert("Référence".to_owned(), Some(reference.to_owned()));
+        properties.insert(
+            "Description".to_owned(),
+            Some(format!("Designation {reference}")),
+        );
+        NodeData::BomComponent {
+            name: name.to_owned(),
+            path: format!("{name}@Root"),
+            file_path: Some(file_path.to_owned()),
+            is_assembly,
+            suppressed: false,
+            hidden: false,
+            quantity,
+            properties,
+            sheet_metal: sw_file_direct_acces::SheetMetalInfo {
+                is_sheet_metal,
+                thickness: Some(2.0),
+                bends: Some(1),
+                flat_bounds: None,
+            },
+        }
+    };
+    // Two occurrences of the same tôle file, a second tôle, a plain part
+    // and a sheet-metal sub-assembly (excluded: only parts are exported).
+    for (index, data) in [
+        bom("toleA", r"G:\SW\toleA.SLDPRT", 3, "REF-A", false, true),
+        bom("toleA bis", r"G:\SW\toleA.SLDPRT", 2, "REF-A", false, true),
+        bom("toleB", r"G:\SW\toleB.SLDPRT", 4, "REF-B", false, true),
+        bom("bolt", r"G:\SW\bolt.SLDPRT", 10, "REF-C", false, false),
+        bom("sub", r"G:\SW\sub.SLDASM", 1, "REF-D", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .add_node(
+                Node::new(
+                    "bom_component",
+                    CanvasPoint::new(500.0, 100.0 + index as f32 * 120.0),
+                    data,
+                )
+                .with_branch_parent(assembly_node, index as i64)
+                .with_fixed_size(CanvasSize::new(BOM_NODE_WIDTH, BOM_NODE_HEIGHT)),
+            )
+            .unwrap();
+    }
+    let operation = wired_operation(
+        &mut store,
+        assembly_node,
+        OperationKind::DxfCreation.label(),
+    );
+
+    // The export set is unchanged: one path per unique tôle file (sorted
+    // here because sibling traversal order is not guaranteed).
+    let mut paths = sheet_metal_paths_under(store.graph(), operation);
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            r"G:\SW\toleA.SLDPRT".to_owned(),
+            r"G:\SW\toleB.SLDPRT".to_owned()
+        ]
+    );
+    // The recap sums the quantities of every occurrence of each file and
+    // excludes plain parts and sub-assemblies.
+    assert_eq!(
+        sheet_metal_quantity_rows_under(store.graph(), operation),
+        vec![
+            DxfQuantityRow {
+                reference: "REF-A".to_owned(),
+                designation: "Designation REF-A".to_owned(),
+                quantity: 5,
+                file: r"G:\SW\toleA.SLDPRT".to_owned(),
+            },
+            DxfQuantityRow {
+                reference: "REF-B".to_owned(),
+                designation: "Designation REF-B".to_owned(),
+                quantity: 4,
+                file: r"G:\SW\toleB.SLDPRT".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn sheet_metal_quantity_rows_cover_a_lone_part_source() {
+    let mut store = CanvasStore::new(Graph::new());
+    // A sheet-metal part input wired directly as the operation's source:
+    // the export yields its own flat pattern, the recap one row of quantity
+    // one, with the reference falling back to the file stem.
+    let part = store
+        .add_node_with_ports(
+            Node::new(
+                "solidworks_input",
+                CanvasPoint::new(100.0, 100.0),
+                NodeData::SolidWorksInput {
+                    path: PathBuf::from(r"G:\SW\seule.SLDPRT"),
+                    file_kind: SolidWorksFileKind::Part,
+                    properties: CustomProperties::new(),
+                    sheet_metal: sw_file_direct_acces::SheetMetalInfo {
+                        is_sheet_metal: true,
+                        thickness: Some(1.0),
+                        bends: Some(1),
+                        flat_bounds: None,
+                    },
+                },
+            )
+            .with_fixed_size(CanvasSize::new(
+                SOLIDWORKS_NODE_WIDTH,
+                SOLIDWORKS_NODE_HEIGHT,
+            )),
+            file_node_ports(NodeId::new()),
+        )
+        .unwrap();
+    let operation = wired_operation(&mut store, part, OperationKind::DxfCreation.label());
+
+    assert_eq!(
+        sheet_metal_quantity_rows_under(store.graph(), operation),
+        vec![DxfQuantityRow {
+            reference: "seule".to_owned(),
+            designation: "Description non renseignée".to_owned(),
+            quantity: 1,
+            file: r"G:\SW\seule.SLDPRT".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn exported_quantity_rows_drop_failed_parts() {
+    let row_a = DxfQuantityRow {
+        reference: "REF-A".to_owned(),
+        designation: "Support".to_owned(),
+        quantity: 5,
+        file: r"G:\SW\toleA.SLDPRT".to_owned(),
+    };
+    let row_b = DxfQuantityRow {
+        reference: "REF-B".to_owned(),
+        designation: "Equerre".to_owned(),
+        quantity: 4,
+        file: r"G:\SW\toleB.SLDPRT".to_owned(),
+    };
+    let row_c = DxfQuantityRow {
+        reference: "REF-C".to_owned(),
+        designation: "Equerre bis".to_owned(),
+        quantity: 1,
+        file: r"G:\SW\toleB2.SLDPRT".to_owned(),
+    };
+    let rows = vec![row_a.clone(), row_b.clone(), row_c.clone()];
+    // Failure messages start with the part path, as the exporter formats
+    // them; the prefix must not swallow the similarly named toleB2.
+    let failures = vec![r"G:\SW\toleB.SLDPRT : export impossible".to_owned()];
+    assert_eq!(
+        exported_quantity_rows(rows.clone(), &failures),
+        vec![row_a.clone(), row_c.clone()]
+    );
+    // No failures: every row is kept.
+    assert_eq!(
+        exported_quantity_rows(rows, &[]),
+        vec![row_a, row_b, row_c]
+    );
+}
+
+#[test]
+fn dxf_quantities_excel_file_is_written() {
+    let rows = vec![DxfQuantityRow {
+        reference: "REF-A".to_owned(),
+        designation: "Support".to_owned(),
+        quantity: 5,
+        file: r"G:\SW\toleA.SLDPRT".to_owned(),
+    }];
+    let path = std::env::temp_dir().join(format!(
+        "sw_flow_dxf_quantities_{}.xlsx",
+        std::process::id()
+    ));
+    write_dxf_quantities_excel(&rows, &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    // A real xlsx is a zip archive with substantial content.
+    assert_eq!(&bytes[0..2], b"PK", "xlsx is a zip archive");
+    assert!(bytes.len() > 500, "workbook has content ({} bytes)", bytes.len());
 }
 
 #[gpui_kit::test]

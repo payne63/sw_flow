@@ -11,6 +11,10 @@
 //! The missing-plans list ("Liste des plans manquant") shares this module:
 //! it lists the parts and assemblies of a Plans operation's source scope
 //! whose file has no drawing (.slddrw) sharing its name on disk.
+//!
+//! The DXF quantity recap shares it too: after a sheet-metal DXF export, an
+//! Excel workbook written next to the DXF files lists each exported part
+//! with its total quantity.
 
 use crate::node_data::{NodeData, SolidWorksFileKind, description, part_number};
 use jellyflow::Node;
@@ -196,6 +200,54 @@ pub(crate) fn write_missing_plans_excel(
                 .write_string(excel_row, 0, &row.reference)
                 .and_then(|sheet| sheet.write_string(excel_row, 1, &row.designation))
                 .and_then(|sheet| sheet.write_string(excel_row, 2, &row.file))
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    workbook.save(path).map_err(|error| error.to_string())
+}
+
+/// One row of the DXF quantity recap: a sheet-metal part exported as DXF
+/// and its total quantity summed across every occurrence in the operation's
+/// source scope.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DxfQuantityRow {
+    pub reference: String,
+    pub designation: String,
+    pub quantity: u32,
+    /// Source document path: used to match the row against per-file export
+    /// failures, not written to the workbook.
+    pub file: String,
+}
+
+/// Write the DXF quantity recap as an Excel workbook next to the exported
+/// DXF files: one row per part, columns Référence / Désignation / Quantité.
+pub(crate) fn write_dxf_quantities_excel(
+    rows: &[DxfQuantityRow],
+    path: &Path,
+) -> Result<(), String> {
+    let mut workbook = Workbook::new();
+    let bold = Format::new().set_bold();
+    {
+        let worksheet = workbook.add_worksheet();
+        worksheet
+            .set_name("Quantités DXF")
+            .map_err(|error| error.to_string())?;
+        worksheet
+            .set_column_width(0, 24.0)
+            .and_then(|sheet| sheet.set_column_width(1, 50.0))
+            .and_then(|sheet| sheet.set_column_width(2, 10.0))
+            .map_err(|error| error.to_string())?;
+        for (column, header) in ["Référence", "Désignation", "Quantité"].iter().enumerate() {
+            worksheet
+                .write_string_with_format(0, column as u16, *header, &bold)
+                .map_err(|error| error.to_string())?;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let excel_row = (index + 1) as u32;
+            worksheet
+                .write_string(excel_row, 0, &row.reference)
+                .and_then(|sheet| sheet.write_string(excel_row, 1, &row.designation))
+                .and_then(|sheet| sheet.write_number(excel_row, 2, row.quantity as f64))
                 .map_err(|error| error.to_string())?;
         }
     }

@@ -1,7 +1,11 @@
-use crate::node_data::{NodeData, OperationKind, SolidWorksFileKind, group_title};
+use crate::flatlist::DxfQuantityRow;
+use crate::node_data::{
+    CustomProperties, NodeData, OperationKind, SolidWorksFileKind, description, group_title,
+    part_number,
+};
 use jellyflow::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) type CanvasStore = GraphStore<NodeData, (), ()>;
 
@@ -296,6 +300,27 @@ pub(crate) fn sheet_metal_paths_under(
     graph: &Graph<NodeData, (), ()>,
     operation_node: NodeId,
 ) -> Vec<String> {
+    // One DXF per unique part file: the same tôle referenced by several
+    // nodes must not produce several exports (case-insensitive comparison).
+    let mut seen = HashSet::new();
+    sheet_metal_entries_under(graph, operation_node)
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .filter(|path| seen.insert(path.to_lowercase()))
+        .collect()
+}
+
+/// Sheet-metal export entries under an operation node's source node: one
+/// entry per matching node in branch-lineage order — (document path,
+/// quantity, properties). BOM components contribute their own quantity; a
+/// sheet-metal part input wired directly as the source contributes one.
+/// Shared by `sheet_metal_paths_under` (the export set) and
+/// `sheet_metal_quantity_rows_under` (the quantity recap), so both always
+/// cover the same parts in the same order.
+fn sheet_metal_entries_under<'a>(
+    graph: &'a Graph<NodeData, (), ()>,
+    operation_node: NodeId,
+) -> Vec<(String, u32, &'a CustomProperties)> {
     let Some(source) = graph
         .edges
         .values()
@@ -304,9 +329,6 @@ pub(crate) fn sheet_metal_paths_under(
     else {
         return Vec::new();
     };
-    // One DXF per unique part file: the same tôle referenced by several
-    // nodes must not produce several exports (case-insensitive comparison).
-    let mut seen = HashSet::new();
     branch_lineage(graph, source)
         .into_iter()
         .filter_map(|id| {
@@ -315,20 +337,51 @@ pub(crate) fn sheet_metal_paths_under(
                 NodeData::BomComponent {
                     file_path: Some(path),
                     is_assembly: false,
+                    quantity,
+                    properties,
                     sheet_metal,
                     ..
-                } if sheet_metal.is_sheet_metal => Some(path.clone()),
+                } if sheet_metal.is_sheet_metal => Some((path.clone(), *quantity, properties)),
                 NodeData::SolidWorksInput {
                     path,
                     file_kind: SolidWorksFileKind::Part,
+                    properties,
                     sheet_metal,
                     ..
-                } if sheet_metal.is_sheet_metal => Some(path.to_string_lossy().into_owned()),
+                } if sheet_metal.is_sheet_metal => {
+                    Some((path.to_string_lossy().into_owned(), 1, properties))
+                }
                 _ => None,
             }
         })
-        .filter(|path| seen.insert(path.to_lowercase()))
         .collect()
+}
+
+/// Quantity recap rows for the DXF export of an operation node: one row per
+/// unique sheet-metal part file under the source node — the same scope as
+/// `sheet_metal_paths_under` — with the total quantity summed across every
+/// occurrence (case-insensitive path comparison), sorted by reference. The
+/// first occurrence of a file provides its path string, reference and
+/// designation.
+pub(crate) fn sheet_metal_quantity_rows_under(
+    graph: &Graph<NodeData, (), ()>,
+    operation_node: NodeId,
+) -> Vec<DxfQuantityRow> {
+    let mut rows: Vec<DxfQuantityRow> = Vec::new();
+    for (path, quantity, properties) in sheet_metal_entries_under(graph, operation_node) {
+        let key = path.to_lowercase();
+        match rows.iter_mut().find(|row| row.file.to_lowercase() == key) {
+            Some(row) => row.quantity += quantity,
+            None => rows.push(DxfQuantityRow {
+                reference: part_number(properties, Path::new(&path)),
+                designation: description(properties),
+                quantity,
+                file: path,
+            }),
+        }
+    }
+    rows.sort_by(|a, b| a.reference.cmp(&b.reference));
+    rows
 }
 
 /// Visible rect `(x, y, width, height)` of a graph node for collision

@@ -8,6 +8,7 @@
 //! down, and drop everything before the thread returns. No COM object ever
 //! crosses a thread boundary.
 
+use crate::flatlist::{DxfQuantityRow, write_dxf_quantities_excel};
 use std::path::{Path, PathBuf};
 
 /// Search the drawings (`.slddrw`) sharing the source file's name in the same
@@ -52,6 +53,25 @@ pub(crate) struct DxfCreationOutcome {
     pub exported: usize,
     /// Per-file failure messages; empty when everything succeeded.
     pub failures: Vec<String>,
+    /// Quantity recap workbook written next to the DXF files: the written
+    /// path on success, the error message on failure. A recap failure does
+    /// not affect the DXF export itself.
+    pub quantity_excel: Result<PathBuf, String>,
+}
+
+/// Keep the recap rows of the parts whose DXF export succeeded: a failure
+/// message starts with the part's document path (`"{path} : {error}"`), so
+/// the failed rows are exactly the ones matching a failure prefix.
+pub(crate) fn exported_quantity_rows(
+    rows: Vec<DxfQuantityRow>,
+    failures: &[String],
+) -> Vec<DxfQuantityRow> {
+    rows.into_iter()
+        .filter(|row| {
+            let prefix = format!("{} : ", Path::new(&row.file).display());
+            !failures.iter().any(|failure| failure.starts_with(&prefix))
+        })
+        .collect()
 }
 
 /// Outcome of a STEP creation.
@@ -63,7 +83,10 @@ pub(crate) struct StepCreationOutcome {
     pub failures: Vec<String>,
 }
 
-/// Export the flat-pattern DXFs of an assembly's sheet-metal parts.
+/// Export the flat-pattern DXFs of an assembly's sheet-metal parts, then
+/// write a quantity recap workbook (`quantites_dxf.xlsx`) into the output
+/// directory, listing each successfully exported part with its total
+/// quantity (`quantity_rows`, collected from the graph by the caller).
 ///
 /// Must be called on a dedicated worker thread: the whole COM sequence
 /// (apartment, connection, export, shutdown) happens here, on this thread.
@@ -72,6 +95,7 @@ pub(crate) struct StepCreationOutcome {
 pub(crate) fn run_dxf_creation(
     assembly_path: &str,
     sheet_metal_paths: &[String],
+    quantity_rows: Vec<DxfQuantityRow>,
     progress: impl Fn(&str),
 ) -> Result<DxfCreationOutcome, String> {
     progress("Initialisation de SolidWorks…");
@@ -95,10 +119,16 @@ pub(crate) fn run_dxf_creation(
 
     let (output_directory, exported, failures) = result?;
     shutdown?;
+    // Quantity recap next to the DXF files, listing only the parts whose
+    // export succeeded. A pure Rust file write, safe on this worker thread.
+    let recap_rows = exported_quantity_rows(quantity_rows, &failures);
+    let recap_path = output_directory.join("quantites_dxf.xlsx");
+    let quantity_excel = write_dxf_quantities_excel(&recap_rows, &recap_path).map(|_| recap_path);
     Ok(DxfCreationOutcome {
         output_directory,
         exported,
         failures,
+        quantity_excel,
     })
 }
 
