@@ -92,6 +92,15 @@ pub(crate) struct PrintOutcome {
     pub failures: Vec<String>,
 }
 
+/// Outcome of a PDF export run.
+#[derive(Debug)]
+pub(crate) struct PdfOutcome {
+    /// Number of successfully exported PDF files.
+    pub exported: usize,
+    /// Per-file failure messages; empty when everything succeeded.
+    pub failures: Vec<String>,
+}
+
 /// Paper-size group of a drawing, after its sheet format: small formats go
 /// to the A4-A3 printer, large formats to the A2-A1-A0 one. `None` for a
 /// format the print run does not support ("Autre" and anything unknown).
@@ -282,6 +291,46 @@ pub(crate) fn run_print_drawings(
 
     shutdown?;
     Ok(PrintOutcome { printed, failures })
+}
+
+/// Export the given drawings to PDF next to their source files (same name,
+/// `.pdf` extension), through SolidWorks' save-as PDF: every sheet of each
+/// drawing, silently. The library's `export_drawing_pdfs` collects per-file
+/// failures without interrupting the following exports.
+///
+/// Must be called on a dedicated worker thread: the whole COM sequence
+/// (apartment, connection, export, shutdown) happens here, on this thread.
+/// `progress` is called on this same thread at each stage boundary so the
+/// caller can surface the operation's state while it runs.
+pub(crate) fn run_pdf_export(
+    file_paths: &[String],
+    progress: impl Fn(&str),
+) -> Result<PdfOutcome, String> {
+    progress("Initialisation de SolidWorks…");
+    let apartment = solidworks_automation::ComApartment::initialize()
+        .map_err(|error| format!("Initialisation COM impossible : {error:?}"))?;
+    progress("Connexion à SolidWorks…");
+    let app = solidworks_automation::SolidWorksApp::connect()
+        .map_err(|error| format!("Connexion à SolidWorks impossible : {error:?}"))?;
+
+    progress(&format!("Export PDF de {} fichier(s)…", file_paths.len()));
+    let result = app
+        .export_drawing_pdfs(file_paths)
+        .map_err(|error| format!("{error:?}"));
+    progress("Fermeture de SolidWorks…");
+    let shutdown = app
+        .shutdown()
+        .map_err(|error| format!("Fermeture de SolidWorks impossible : {error:?}"));
+
+    drop(app);
+    drop(apartment);
+
+    let (exported, failures) = result?;
+    shutdown?;
+    Ok(PdfOutcome {
+        exported,
+        failures,
+    })
 }
 
 /// Open a file in SolidWorks and bring its window to the foreground.

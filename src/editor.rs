@@ -5,8 +5,9 @@ use crate::flatlist::{
 };
 use crate::node_data::{CustomProperties, NodeData, OperationKind, SolidWorksFileKind, group_title};
 use crate::operations::{
-    DxfCreationOutcome, PrintOutcome, StepCreationOutcome, available_printers, find_plan_files,
-    open_with_os, run_dxf_creation, run_open_file, run_print_drawings, run_step_creation,
+    DxfCreationOutcome, PdfOutcome, PrintOutcome, StepCreationOutcome, available_printers,
+    find_plan_files, open_with_os, run_dxf_creation, run_open_file, run_pdf_export,
+    run_print_drawings, run_step_creation,
 };
 use crate::persistence::{SavedGraph, load_graph_from_path};
 use crate::renderer::{
@@ -1770,6 +1771,9 @@ impl SwFlowEditor {
                     cx,
                 );
             }
+            Some(OperationKind::Pdf) => {
+                self.process_pdf_export(node, &source_paths, window, cx);
+            }
             Some(OperationKind::FlatListCreation) => {
                 self.process_flat_parts_list(node, window, cx);
             }
@@ -2176,6 +2180,110 @@ impl SwFlowEditor {
             Err(error) => {
                 eprintln!("Impression impossible : {error}");
                 show_message_dialog(window, cx, "Impression impossible", vec![error]);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Launch the PDF export of the operation's source drawings: each plan
+    /// is saved as PDF next to its source file through SolidWorks' save-as.
+    /// The COM run happens on a worker thread while the card shows the
+    /// current stage, and the outcome is reported.
+    fn process_pdf_export(
+        &mut self,
+        node: NodeId,
+        source_paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One run at a time per operation node: while a run is in flight the
+        // card shows its stage instead of the Process button.
+        if self.operation_stage(node).is_some() || source_paths.is_empty() {
+            return;
+        }
+        let file_paths: Vec<String> = source_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        // Immediate feedback on click, before the worker even starts.
+        self.set_operation_stage(node, "Démarrage…".to_owned(), cx);
+        let host = cx.entity().downgrade();
+        let progress = Arc::new(Mutex::new(OperationRunProgress {
+            stage: String::new(),
+            finished: false,
+        }));
+        let worker_progress = progress.clone();
+        window
+            .spawn(cx, async move |cx| {
+                // One synchronous block on one worker thread: the COM
+                // apartment, connection, export and shutdown all happen
+                // there, so no COM object ever crosses a thread boundary.
+                // Stage messages cross to the UI through the shared progress.
+                let worker = cx.background_executor().spawn(async move {
+                    let result = run_pdf_export(&file_paths, |stage| {
+                        worker_progress.lock().unwrap().stage = stage.to_owned();
+                    });
+                    worker_progress.lock().unwrap().finished = true;
+                    result
+                });
+                // Forward the worker's stage messages to the node's card
+                // while the export runs.
+                let mut last_stage = String::new();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let (stage, finished) = {
+                        let state = progress.lock().unwrap();
+                        (state.stage.clone(), state.finished)
+                    };
+                    if finished {
+                        break;
+                    }
+                    if !stage.is_empty() && stage != last_stage {
+                        last_stage = stage.clone();
+                        let _ = cx.update(|_, cx| {
+                            let _ = host.update(cx, |this, cx| {
+                                this.set_operation_stage(node, stage, cx);
+                            });
+                        });
+                    }
+                }
+                let result = worker.await;
+                let _ = cx.update(|window, cx| {
+                    let _ = host.update(cx, |this, cx| {
+                        this.clear_operation_stage(node, cx);
+                        this.on_pdf_export_finished(result, window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Report a finished PDF export: exported count and per-file failures,
+    /// or the error message. The created PDFs are not opened afterwards:
+    /// like the DXF files, they are left for the user to browse.
+    fn on_pdf_export_finished(
+        &mut self,
+        result: Result<PdfOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let mut lines = vec![format!(
+                    "{} fichier(s) exporté(s) en PDF à côté des fichiers sources.",
+                    outcome.exported
+                )];
+                if !outcome.failures.is_empty() {
+                    lines.push("Échecs :".to_owned());
+                    lines.extend(outcome.failures);
+                }
+                show_message_dialog(window, cx, "Export PDF terminé", lines);
+            }
+            Err(error) => {
+                eprintln!("Export PDF impossible : {error}");
+                show_message_dialog(window, cx, "Export PDF impossible", vec![error]);
             }
         }
         cx.notify();

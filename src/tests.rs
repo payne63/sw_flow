@@ -4186,8 +4186,13 @@ fn sheet_metal_paths_under_includes_a_sheet_metal_part_source() {
     );
 }
 
+/// Process on an operation node whose label matches no known operation
+/// kind still opens the not-implemented notice. Safety: the unknown label
+/// can never dispatch to a real COM run, which no headless test may launch.
 #[gpui_kit::test]
-fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAppContext) {
+fn process_button_shows_not_implemented_dialog_for_unknown_operation(
+    cx: &mut gpui_kit::TestAppContext,
+) {
     cx.update(gpui_kit::init);
     let editor = Rc::new(RefCell::new(None));
     let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
@@ -4203,7 +4208,7 @@ fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAp
     let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
     ui.refresh().unwrap();
 
-    // A PDF operation node: its action is not implemented yet.
+    // An operation node with a label no OperationKind matches.
     let operation = ui.update(|_window, cx| {
         let store = {
             let editor = editor.read(cx);
@@ -4217,7 +4222,7 @@ fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAp
                         CanvasPoint::new(100.0, 100.0),
                         NodeData::Operation {
                             include_children: false,
-                            label: OperationKind::Pdf.label().to_owned(),
+                            label: "Operation future".to_owned(),
                             source_paths: vec![PathBuf::from("piece.SLDPRT")],
                             printer_a4_a3: None,
                             printer_a2_a0: None,
@@ -4272,6 +4277,85 @@ fn process_button_shows_not_implemented_dialog_for_pdf(cx: &mut gpui_kit::TestAp
     ui.read(|cx| {
         let store = editor.read(cx).entity_graph_store.read(cx);
         assert!(store.graph().nodes.contains_key(&operation));
+    });
+}
+
+/// Process on a PDF operation node dispatches to the PDF export, not to the
+/// not-implemented notice: with no source path the export returns before
+/// any COM work, so no dialog opens and no stage is set. Safety: the empty
+/// source list is what keeps this headless — with sources, Process would
+/// launch a real SolidWorks export on the test machine.
+#[gpui_kit::test]
+fn pdf_process_dispatches_to_the_export_with_empty_sources(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let editor = Rc::new(RefCell::new(None));
+    let window = cx.open_window(gpui_kit::size(gpui_kit::px(900.0), gpui_kit::px(700.0)), {
+        let editor = editor.clone();
+        move |window, cx| {
+            let view = cx.new(|cx| SwFlowEditor::new(window, cx));
+            *editor.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        }
+    });
+    let editor = editor.borrow_mut().take().unwrap();
+    let window_handle = window.into();
+    let mut ui = gpui_kit::VisualTestContext::from_window(window_handle, cx);
+    ui.refresh().unwrap();
+
+    let operation = ui.update(|_window, cx| {
+        let store = editor.read(cx).entity_graph_store.clone();
+        store.update(cx, |store, _| {
+            store
+                .add_node_with_ports(
+                    Node::new(
+                        "operation",
+                        CanvasPoint::new(100.0, 100.0),
+                        NodeData::Operation {
+                            include_children: false,
+                            label: OperationKind::Pdf.label().to_owned(),
+                            source_paths: vec![],
+                            printer_a4_a3: None,
+                            printer_a2_a0: None,
+                        },
+                    )
+                    .with_fixed_size(CanvasSize::new(
+                        OPERATION_NODE_WIDTH,
+                        OPERATION_NODE_HEIGHT,
+                    )),
+                    operation_node_ports(NodeId::new()),
+                )
+                .unwrap()
+        })
+    });
+    ui.refresh().unwrap();
+
+    ui.update(|window, cx| {
+        editor.update(cx, |this, cx| {
+            this.process_operation(operation, window, cx);
+        });
+    });
+    ui.refresh().unwrap();
+    ui.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+
+    // No not-implemented dialog: the PDF export accepted the dispatch and
+    // returned early on the empty source list.
+    let dialog_open = ui
+        .update_window(window_handle, |_, window, _| {
+            gpui_kit::base::test_support::snapshots(window)
+                .into_iter()
+                .any(|snapshot| snapshot.label() == Some("Fermer"))
+        })
+        .unwrap();
+    assert!(!dialog_open, "no dialog opens for an empty PDF export");
+    ui.read(|cx| {
+        assert!(
+            editor.read(cx).operation_stage(operation).is_none(),
+            "no export run started on an empty source list"
+        );
     });
 }
 
